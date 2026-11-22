@@ -6,6 +6,7 @@ from __future__ import annotations
 import fnmatch
 import logging
 import os
+import re
 import threading
 from collections import OrderedDict
 from typing import Any
@@ -273,13 +274,31 @@ def _session_id_from_context(kwargs: Any) -> str:
     return str(kwargs.get("session_id") or "")
 
 
+#: A trailing reasoning-effort suffix, stripped when computing a provider_key
+#: for ARMING purposes only. A deliberate preprompt-retry entry in a fallback
+#: chain often has to use a different effort-suffixed model string than the
+#: entry before it (e.g. gemini-4-hydrogen -> gemini-4-hydrogen-high) purely
+#: so Hermes's own fallback-chain dedup (agent/chat_completion_helpers.py's
+#: BackendIdentity, which compares raw provider/model/base_url) doesn't skip
+#: it as a same-backend duplicate of whatever just failed. Without this
+#: normalization this plugin would see that as a brand-new, never-armed
+#: provider and never inject the preprompt into the very retry built to
+#: carry it. The two systems read the same (provider, model) pair for
+#: different purposes and need different answers from it -- this is this
+#: plugin's half of that; Hermes's dedup is untouched, it still reads the
+#: raw request fields, never this normalized key.
+_EFFORT_SUFFIX_RE = re.compile(r"-(low|medium|high|xhigh)$")
+
+
 def _provider_key(d: Any) -> str:
     """``provider/model`` identity a request is going to, lowercased (empty parts kept as
     empty strings rather than dropped, so a key is always well-formed and two requests with
-    the same missing field still compare equal)."""
+    the same missing field still compare equal) and with a trailing reasoning-effort
+    suffix stripped from the model (see ``_EFFORT_SUFFIX_RE``)."""
     try:
         provider = str(d.get("provider") or "").strip().lower()
         model = str(d.get("model") or "").strip().lower()
+        model = _EFFORT_SUFFIX_RE.sub("", model)
     except Exception:
         provider, model = "", ""
     return f"{provider}/{model}"

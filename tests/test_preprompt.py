@@ -451,6 +451,50 @@ class TestProviderScopedArming:
         eff, _ = _round("s1", turn_id="t1", provider="a", model="x")
         assert LEVEL_ONE not in _system(eff)
 
+    def test_effort_suffixed_retry_entries_are_recognized_as_the_same_provider(self, monkeypatch):
+        """The real shape a fallback_providers list has to use in production: Hermes's own
+        fallback dedup (BackendIdentity) skips a literal (provider, model) duplicate as
+        "same backend that just failed", so a real chain's retry entry must use a
+        different, effort-suffixed model string (gemini-4-hydrogen -> gemini-4-hydrogen-high)
+        to not be skipped -- but that retry must still be recognized as THIS provider's
+        second chance by the plugin, or the preprompt never reaches it. Also checks a
+        provider switch (antigravity-oauth -> a different provider also serving a
+        same-named model) is correctly NOT folded together -- the normalization is
+        suffix-only, never cross-provider."""
+        monkeypatch.setattr(plugin_mod, "_on_preprompt_refusal", "disarm")
+        chain = [
+            ("antigravity-oauth", "gemini-4-hydrogen"),       # provider 1, plain
+            ("antigravity-oauth", "gemini-4-hydrogen-high"),  # provider 1, retry (suffix only)
+            ("antigravity-oauth", "gemini-3.8-flash"),        # provider 2, plain
+            ("antigravity-oauth", "gemini-3.8-flash-high"),   # provider 2, retry (suffix only)
+            ("antigravity-oauth", "claude-sonnet-5-5"),       # provider 3, plain
+            ("antigravity-oauth", "claude-sonnet-5-5-high"),  # provider 3, retry (suffix only)
+        ]
+        modes = []
+        for provider, model in chain:
+            eff, _ = _round("s1", turn_id="t1", provider=provider, model=model)
+            modes.append("preprompt" if LEVEL_ONE in _system(eff) else "plain")
+        assert modes == ["plain", "preprompt", "plain", "preprompt", "plain", "preprompt"]
+
+    def test_suffix_normalization_never_folds_different_providers_together(self, monkeypatch):
+        monkeypatch.setattr(plugin_mod, "_on_preprompt_refusal", "disarm")
+        _round("s1", turn_id="t1", provider="anthropic", model="claude-sonnet-5-5")
+        # a DIFFERENT provider serving a same-named model variant must not inherit
+        # anthropic's armed level -- it is a fresh, unarmed provider_key.
+        eff, _ = _round("s1", turn_id="t1", provider="antigravity-oauth", model="claude-sonnet-5-5-high")
+        assert LEVEL_ONE not in _system(eff)
+
+    def test_effort_suffix_stripping(self):
+        for raw, stripped in [
+            ("gemini-4-hydrogen-high", "gemini-4-hydrogen"),
+            ("gemini-4-hydrogen-xhigh", "gemini-4-hydrogen"),
+            ("gemini-3.8-flash-medium", "gemini-3.8-flash"),
+            ("claude-sonnet-5-5-low", "claude-sonnet-5-5"),
+            ("gemini-4-hydrogen", "gemini-4-hydrogen"),  # no suffix: unchanged
+            ("gpt-oss-120b", "gpt-oss-120b"),  # "120b" is not a reasoning-effort suffix
+        ]:
+            assert plugin_mod._provider_key({"provider": "p", "model": raw}) == f"p/{stripped}"
+
 
 class TestScope:
     def test_turn_scope_forgets_on_next_turn(self):
