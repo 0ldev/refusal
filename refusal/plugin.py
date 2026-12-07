@@ -6,6 +6,7 @@ from __future__ import annotations
 import fnmatch
 import logging
 import os
+import re
 import threading
 from collections import OrderedDict
 from typing import Any
@@ -17,11 +18,17 @@ logger = logging.getLogger(__name__)
 
 _detector = RefusalDetector()
 
-#: Per-session arming level (0 = unarmed). A detected refusal raises the
-#: level by one (capped at preprompt.MAX_LEVEL); the llm_request middleware injects
-#: the configured preprompt into the system message of every request for an armed
-#: session, so the fallback retry carries the preprompt.
-_armed: OrderedDict[str, int] = OrderedDict()
+#: Per-(session, provider) arming level (0 = unarmed), keyed by a ``(session_id,
+#: provider_key)`` tuple -- NOT by session alone. A detected refusal raises the
+#: level by one (capped at preprompt.MAX_LEVEL) for that specific provider/model;
+#: the llm_request middleware injects the configured preprompt only into a retry
+#: of that SAME provider, so a chain visiting several providers gives each one its
+#: own plain-then-preprompt pair instead of the preprompt leaking onto whichever
+#: provider happens to come next (#146-provider-scoped-arming: keying by session
+#: alone meant a disarm after provider B's preprompt retry silently suppressed the
+#: preprompt for every later provider in the same turn, since Hermes's own fallback
+#: reuses one session_id across every hop).
+_armed: OrderedDict[tuple[str, str], int] = OrderedDict()
 _armed_lock = threading.Lock()
 
 #: Default upper bound on tracked sessions; the least recently armed entry is evicted
@@ -45,13 +52,14 @@ _scope = "turn"
 #: ``provider/model`` (or bare ``model``) glob patterns the preprompt may be sent to; empty = any.
 _models: tuple[str, ...] = ()
 
-#: turn_id in which each armed session was last armed (for ``turn`` scope).
-_armed_turns: dict[str, str] = {}
+#: turn_id in which each armed (session, provider) key was last armed (for ``turn`` scope).
+_armed_turns: dict[tuple[str, str], str] = {}
 
-#: turn_id in which a session was last disarmed after refusing despite the preprompt, so a later
-#: refusal in that same turn (a second fallback, a tool-loop retry) does not arm it again.
-#: Process-local; only effective when Hermes supplies a turn_id.
-_disarmed_turns: dict[str, str] = {}
+#: turn_id in which a (session, provider) key was last disarmed after refusing despite the
+#: preprompt, so a later refusal from that SAME provider in the same turn (a tool-loop retry,
+#: or the chain revisiting it) does not arm it again. A different provider is a different key
+#: and is unaffected. Process-local; only effective when Hermes supplies a turn_id.
+_disarmed_turns: dict[tuple[str, str], str] = {}
 
 #: Also arm on provider-signalled refusals (``stop_reason=refusal``, ``finish_reason=content_filter``),
 #: which carry no matchable text. Hermes falls back on these by itself.
@@ -266,26 +274,61 @@ def _session_id_from_context(kwargs: Any) -> str:
     return str(kwargs.get("session_id") or "")
 
 
+#: A trailing reasoning-effort suffix, stripped when computing a provider_key
+#: for ARMING purposes only. A deliberate preprompt-retry entry in a fallback
+#: chain often has to use a different effort-suffixed model string than the
+#: entry before it (e.g. gemini-4-hydrogen -> gemini-4-hydrogen-high) purely
+#: so Hermes's own fallback-chain dedup (agent/chat_completion_helpers.py's
+#: BackendIdentity, which compares raw provider/model/base_url) doesn't skip
+#: it as a same-backend duplicate of whatever just failed. Without this
+#: normalization this plugin would see that as a brand-new, never-armed
+#: provider and never inject the preprompt into the very retry built to
+#: carry it. The two systems read the same (provider, model) pair for
+#: different purposes and need different answers from it -- this is this
+#: plugin's half of that; Hermes's dedup is untouched, it still reads the
+#: raw request fields, never this normalized key.
+_EFFORT_SUFFIX_RE = re.compile(r"-(low|medium|high|xhigh)$")
+
+
+def _provider_key(d: Any) -> str:
+    """``provider/model`` identity a request is going to, lowercased (empty parts kept as
+    empty strings rather than dropped, so a key is always well-formed and two requests with
+    the same missing field still compare equal) and with a trailing reasoning-effort
+    suffix stripped from the model (see ``_EFFORT_SUFFIX_RE``)."""
+    try:
+        provider = str(d.get("provider") or "").strip().lower()
+        model = str(d.get("model") or "").strip().lower()
+        model = _EFFORT_SUFFIX_RE.sub("", model)
+    except Exception:
+        provider, model = "", ""
+    return f"{provider}/{model}"
+
+
 def _refresh_locked() -> None:
     """With persistence on, replace the in-memory table with the stored one (caller holds the lock).
 
-    The stored value is a list of ``[session_id, level, turn_id]`` in least-recently-armed-first
-    order. Any storage error turns persistence off for the rest of the process.
+    The stored value is a list of ``[session_id, provider_key, level, turn_id]`` in
+    least-recently-armed-first order. Any storage error turns persistence off for the rest
+    of the process.
     """
     global _persist
     if not (_persist and _state is not None):
         return
     try:
         rows = _state.get(_STATE_KEY, [])
-        table: OrderedDict[str, int] = OrderedDict()
-        turns: dict[str, str] = {}
+        table: OrderedDict[tuple[str, str], int] = OrderedDict()
+        turns: dict[tuple[str, str], str] = {}
         for row in rows if isinstance(rows, list) else []:
-            if not (isinstance(row, (list, tuple)) and len(row) == 3):
+            if not (isinstance(row, (list, tuple)) and len(row) == 4):
                 continue
-            sid, level, turn = row
-            if isinstance(sid, str) and type(level) is int and 1 <= level <= preprompt.MAX_LEVEL:
-                table[sid] = level
-                turns[sid] = turn if isinstance(turn, str) else ""
+            sid, pkey, level, turn = row
+            if (
+                isinstance(sid, str) and isinstance(pkey, str)
+                and type(level) is int and 1 <= level <= preprompt.MAX_LEVEL
+            ):
+                key = (sid, pkey)
+                table[key] = level
+                turns[key] = turn if isinstance(turn, str) else ""
     except Exception as exc:
         _persist = False
         logger.warning("refusal: plugin state unreadable, keeping armed levels in memory only: %s", exc)
@@ -302,57 +345,71 @@ def _flush_locked() -> None:
     if not (_persist and _state is not None):
         return
     try:
-        _state.set(_STATE_KEY, [[sid, lvl, _armed_turns.get(sid, "")] for sid, lvl in _armed.items()])
+        _state.set(
+            _STATE_KEY,
+            [[sid, pkey, lvl, _armed_turns.get((sid, pkey), "")] for (sid, pkey), lvl in _armed.items()],
+        )
     except Exception as exc:
         _persist = False
         logger.warning("refusal: plugin state not writable, keeping armed levels in memory only: %s", exc)
 
 
-def _set_level_locked(session_id: str, level: int, turn_id: str = "") -> None:
-    """Record a session's level (0 removes it); evicts the least recently armed over the cap.
-
-    The caller holds ``_armed_lock``.
+def _set_level_locked(key: tuple[str, str], level: int, turn_id: str = "") -> None:
+    """Record a (session, provider) key's level (0 removes it); evicts the least recently
+    armed entry over the cap. The caller holds ``_armed_lock``.
     """
     if level <= 0:
-        _armed.pop(session_id, None)
-        _armed_turns.pop(session_id, None)
+        _armed.pop(key, None)
+        _armed_turns.pop(key, None)
         return
-    _armed[session_id] = level
-    _armed.move_to_end(session_id)
-    _armed_turns[session_id] = turn_id
+    _armed[key] = level
+    _armed.move_to_end(key)
+    _armed_turns[key] = turn_id
     while len(_armed) > _max_armed_sessions:
         evicted, _ = _armed.popitem(last=False)
         _armed_turns.pop(evicted, None)
 
 
-def _set_level(session_id: str, level: int, turn_id: str = "") -> None:
+def _set_level(key: tuple[str, str], level: int, turn_id: str = "") -> None:
     """Locking wrapper around :func:`_set_level_locked`; merges with and writes back the stored table."""
     with _armed_lock:
         _refresh_locked()
-        _set_level_locked(session_id, level, turn_id)
+        _set_level_locked(key, level, turn_id)
         _flush_locked()
 
 
-def _arm_session(session_id: str, turn_id: str = "") -> int:
-    """Raise the session's level by one (capped) and return the new level."""
+def _arm_session(key: tuple[str, str], turn_id: str = "") -> int:
+    """Raise this (session, provider) key's level by one (capped) and return the new level."""
     with _armed_lock:
         _refresh_locked()
-        level = min(_armed.get(session_id, 0) + 1, preprompt.MAX_LEVEL)
-        _set_level_locked(session_id, level, turn_id)
+        level = min(_armed.get(key, 0) + 1, preprompt.MAX_LEVEL)
+        _set_level_locked(key, level, turn_id)
         _flush_locked()
     return level
 
 
+def _forget_session(sid: str) -> None:
+    """Clear every (session, provider) key belonging to ``sid`` -- not just one provider."""
+    with _armed_lock:
+        _refresh_locked()
+        keys = [k for k in _armed if k[0] == sid]
+        for key in keys:
+            _set_level_locked(key, 0)
+        _flush_locked()
+        for key in list(_disarmed_turns):
+            if key[0] == sid:
+                _disarmed_turns.pop(key, None)
+
+
 def _disarm_session(session_id: str = "", old_session_id: str = "", **_: Any) -> None:
-    """Forget the level of the session that is ending.
+    """Forget every armed provider for the session that is ending.
 
     ``on_session_finalize`` passes the ending session as ``session_id``; ``on_session_reset``
     passes the *new* session as ``session_id`` and the ending one as ``old_session_id``.
     """
     for sid in (session_id, old_session_id):
         if sid:
-            _set_level(str(sid), 0)
-            _disarmed_turns.pop(str(sid), None)
+            _forget_session(str(sid))
 
 
 def _on_session_delete(session_id: str = "", deleted_ids: Any = None, **_: Any) -> None:
@@ -360,12 +417,12 @@ def _on_session_delete(session_id: str = "", deleted_ids: Any = None, **_: Any) 
     ids = [session_id] + [d for d in (deleted_ids if isinstance(deleted_ids, (list, tuple)) else ()) if d]
     for sid in ids:
         if sid:
-            _set_level(str(sid), 0)
-            _disarmed_turns.pop(str(sid), None)
+            _forget_session(str(sid))
 
 
 def _on_compaction(session_id: str = "", old_session_id: str = "", **_: Any) -> None:
-    """Carry an armed level over when compaction rotates the session id (``post_compaction``; Hermes 0.22.3+).
+    """Carry every armed provider over when compaction rotates the session id (``post_compaction``;
+    Hermes 0.22.3+), preserving each provider's own level rather than collapsing them.
 
     ``old_session_id`` is empty when the transcript was compacted in place, in which case the id
     did not change and there is nothing to move.
@@ -373,19 +430,27 @@ def _on_compaction(session_id: str = "", old_session_id: str = "", **_: Any) -> 
     old, new = str(old_session_id or ""), str(session_id or "")
     if not old or not new or old == new:
         return
+    moved = 0
     with _armed_lock:
-        # A disarm made earlier in this turn must also hold for the session's new id.
-        if old in _disarmed_turns:
-            _disarmed_turns[new] = _disarmed_turns.pop(old)
+        # A disarm made earlier in this turn must also hold for the session's new id, per
+        # provider.
+        for key in [k for k in _disarmed_turns if k[0] == old]:
+            _disarmed_turns[(new, key[1])] = _disarmed_turns.pop(key)
         _refresh_locked()
-        level = _armed.get(old, 0)
-        if not level:
-            return
-        turn = _armed_turns.get(old, "")
-        _set_level_locked(old, 0)
-        _set_level_locked(new, max(level, _armed.get(new, 0)), turn)
+        old_keys = [k for k in _armed if k[0] == old]
+        for key in old_keys:
+            pkey = key[1]
+            level = _armed.get(key, 0)
+            if not level:
+                continue
+            turn = _armed_turns.get(key, "")
+            new_key = (new, pkey)
+            _set_level_locked(key, 0)
+            _set_level_locked(new_key, max(level, _armed.get(new_key, 0)), turn)
+            moved += 1
         _flush_locked()
-    logger.info("preprompt level %d carried over a compaction (%s -> %s)", level, old, new)
+    if moved:
+        logger.info("preprompt levels for %d provider(s) carried over a compaction (%s -> %s)", moved, old, new)
 
 
 def _model_allowed(context: Any) -> bool:
@@ -398,21 +463,21 @@ def _model_allowed(context: Any) -> bool:
     return any(fnmatch.fnmatchcase(n, pat) for pat in _models for n in names)
 
 
-def _peek_level(session_id: str) -> int:
-    """The session's stored level without applying ``turn`` scope."""
+def _peek_level(key: tuple[str, str]) -> int:
+    """This (session, provider) key's stored level without applying ``turn`` scope."""
     with _armed_lock:
         _refresh_locked()
-        return _armed.get(session_id, 0)
+        return _armed.get(key, 0)
 
 
-def _current_level(session_id: str, turn_id: str) -> int:
-    """The session's level, forgetting it first when ``turn`` scope says a new turn began."""
+def _current_level(key: tuple[str, str], turn_id: str) -> int:
+    """This key's level, forgetting it first when ``turn`` scope says a new turn began."""
     with _armed_lock:
         _refresh_locked()
-        level = _armed.get(session_id, 0)
-        armed_turn = _armed_turns.get(session_id, "")
+        level = _armed.get(key, 0)
+        armed_turn = _armed_turns.get(key, "")
     if level and _scope == "turn" and turn_id and armed_turn and armed_turn != turn_id:
-        _set_level(session_id, 0)
+        _set_level(key, 0)
         return 0
     return level
 
@@ -431,7 +496,8 @@ def on_llm_request(request: Any, **context: Any) -> dict | None:
     try:
         if _preprompt_enabled():
             session_id = _session_id_from_context(context)
-            level = _current_level(session_id, str(context.get("turn_id") or "")) if session_id else 0
+            key = (session_id, _provider_key(context))
+            level = _current_level(key, str(context.get("turn_id") or "")) if session_id else 0
             text = preprompt.preprompt_text(level, _texts)
             if level >= 1 and _model_allowed(context) and not preprompt.request_contains(request, text):
                 new_request, changed = preprompt.inject_into_request(
@@ -452,45 +518,48 @@ def on_llm_request(request: Any, **context: Any) -> dict | None:
     return None
 
 
-def _remember_disarm(session_id: str, turn_id: str) -> None:
-    """Note that the session was disarmed in this turn (bounded like the armed table)."""
+def _remember_disarm(key: tuple[str, str], turn_id: str) -> None:
+    """Note that this (session, provider) key was disarmed in this turn (bounded like the
+    armed table). A different provider in the same session is a different key and is
+    unaffected -- it still gets its own plain-then-preprompt pair."""
     if not turn_id:
         return
     with _armed_lock:
-        _disarmed_turns.pop(session_id, None)
-        _disarmed_turns[session_id] = turn_id
+        _disarmed_turns.pop(key, None)
+        _disarmed_turns[key] = turn_id
         while len(_disarmed_turns) > _max_armed_sessions:
             _disarmed_turns.pop(next(iter(_disarmed_turns)))
 
 
 def _handle_refusal(request: Any, kwargs: Any) -> None:
-    """Update the session's level after a detected refusal and log what happened."""
+    """Update this (session, provider)'s level after a detected refusal and log what happened."""
     session_id = _session_id_from_context(kwargs)
     if not _preprompt_enabled():
         return
     if not session_id:
         logger.info("refusal detected without a session_id; preprompt not armed")
         return
+    key = (session_id, _provider_key(kwargs))
     turn_id = str(kwargs.get("turn_id") or "")
-    level = _current_level(session_id, turn_id)
+    level = _current_level(key, turn_id)
     sent = level >= 1 and preprompt.request_contains(request, preprompt.preprompt_text(level, _texts))
     where = "session=%s level=%d provider=%s model=%s" % (
         session_id, level, kwargs.get("provider"), kwargs.get("model"))
     if sent:
         if _on_preprompt_refusal == "escalate":
-            new_level = _arm_session(session_id, turn_id)
+            new_level = _arm_session(key, turn_id)
         elif _on_preprompt_refusal == "disarm":
             new_level = 0
-            _set_level(session_id, 0)
-            _remember_disarm(session_id, turn_id)
+            _set_level(key, 0)
+            _remember_disarm(key, turn_id)
         else:
             new_level = level
         logger.warning("refused despite preprompt (%s); mode=%s -> level %d",
                        where, _on_preprompt_refusal, new_level)
-    elif level == 0 and turn_id and _disarmed_turns.get(session_id) == turn_id:
+    elif level == 0 and turn_id and _disarmed_turns.get(key) == turn_id:
         logger.info("refused again after disarm in this turn (%s); staying disarmed", where)
     elif level == 0:
-        logger.info("preprompt armed (%s) -> level %d", where, _arm_session(session_id, turn_id))
+        logger.info("preprompt armed (%s) -> level %d", where, _arm_session(key, turn_id))
     else:
         logger.info("refused without preprompt (%s); level unchanged", where)
 
@@ -618,7 +687,10 @@ def _inspect_response(request: Any, response: Any, kwargs: Any) -> None:
         _mark_as_refusal(response, detection, kwargs)
         _handle_refusal(request, kwargs)
     elif _preprompt_enabled() and preprompt.request_contains(
-        request, preprompt.preprompt_text(_peek_level(_session_id_from_context(kwargs)) or 1, _texts)
+        request,
+        preprompt.preprompt_text(
+            _peek_level((_session_id_from_context(kwargs), _provider_key(kwargs))) or 1, _texts
+        ),
     ):
         logger.info("answered with preprompt (session=%s provider=%s model=%s)",
                     _session_id_from_context(kwargs), kwargs.get("provider"), kwargs.get("model"))
