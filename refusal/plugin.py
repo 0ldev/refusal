@@ -564,15 +564,97 @@ def _handle_refusal(request: Any, kwargs: Any) -> None:
         logger.info("refused without preprompt (%s); level unchanged", where)
 
 
+#: Substrings (lowercased) that mark a raised provider exception as a safety/content-policy
+#: block rather than a transport/auth/other error. The Anthropic entries are confirmed from a
+#: real captured case (task t_1140eb60: a worker crashed with "Provider said: Cyber safeguards
+#: flagged this message... Cyber Verification Program..." -- Anthropic's own public safety-system
+#: name, not anything about any private project). The Gemini entries are Google's own documented
+#: ``promptFeedback.blockReason`` enum values (SAFETY, PROHIBITED_CONTENT) -- provisional, not yet
+#: confirmed against a real antigravity-oauth crash sample; narrow this list if a real sample
+#: shows different wording before relying on it.
+_EXCEPTION_REFUSAL_PATTERNS = (
+    "cyber safeguard",
+    "cyber verification program",
+    "flagged for possible cybersecurity risk",
+    "trusted access for cyber",
+    "violates our usage policies",
+    "violates openai's usage policies",
+    "prompt was flagged by our safety",
+    "responses cannot be generated due to safety",
+    "content_filter",
+    "blockreason",
+    "prohibited_content",
+)
+
+
+def _exception_refusal_reason(exc: BaseException) -> str:
+    """The matched pattern if ``exc``'s message looks like a provider safety/content-policy
+    block, else ``""``. Deliberately narrow and substring-based (mirrors how Hermes's own
+    core classifier matches this shape) so an unrelated transport/auth/billing error is never
+    mistaken for a refusal and silently swallowed."""
+    msg = str(exc).lower()
+    for pattern in _EXCEPTION_REFUSAL_PATTERNS:
+        if pattern in msg:
+            return pattern
+    return ""
+
+
+def _handle_execution_exception(exc: BaseException, request: Any, kwargs: Any) -> Any:
+    """``next_call()`` raised instead of returning a response -- the shape a provider's own
+    safety system takes when it rejects a request outright (confirmed real case: Anthropic's
+    "Cyber safeguards" block, which raises from the provider call and otherwise crashes the
+    whole worker process, since nothing else in the turn loop recognizes this exact wording as
+    a content-policy block). When the exception matches, synthesize the same content_filter
+    shape ``_mark_as_refusal`` already produces for a completed-but-refused turn, so Hermes's
+    own ``fallback_providers`` cascades in-turn on this first signal -- instead of the exception
+    propagating out of this middleware and killing the process before any fallback ever runs.
+
+    Returns the synthetic response, or ``None`` to let the original exception propagate
+    unchanged (not a recognized safety-block shape -- a real transport/auth/other error Hermes's
+    own classification should still handle exactly as before).
+    """
+    try:
+        reason = _exception_refusal_reason(exc)
+        if not reason:
+            return None
+        detection = DetectionResult(
+            is_refusal=True, kind="exception", reason=reason, matched_text=str(exc)[:300],
+        )
+        response: dict[str, Any] = {
+            "choices": [{"finish_reason": None, "message": {"role": "assistant", "content": ""}}],
+            "stop_reason": None,
+        }
+        _mark_as_refusal(response, detection, kwargs)
+        _handle_refusal(request, kwargs)
+        return response
+    except Exception:
+        # Fail-soft like everything else in this plugin: if synthesizing the response itself
+        # breaks, let the ORIGINAL provider exception propagate rather than hide it behind a
+        # new one.
+        return None
+
+
 def on_llm_execution(**kwargs: Any) -> Any:
     """Run the model call, then flag refusals as content_filter to trigger fallback.
 
     Everything after the provider call is fail-soft: an error in detection or in the
     preprompt bookkeeping is logged and the response is returned as received.
+
+    The call itself is wrapped too: a provider safety/content-policy block can raise
+    instead of returning a response (see ``_handle_execution_exception``); every other kind
+    of exception (transport, auth, billing, ...) is re-raised unchanged.
     """
     next_call = kwargs.get("next_call")
     request = kwargs.get("request")
-    response = next_call(request) if next_call else None
+    if next_call is None:
+        return None
+    try:
+        response = next_call(request)
+    except Exception as exc:
+        handled = _handle_execution_exception(exc, request, kwargs)
+        if handled is not None:
+            return handled
+        raise
 
     if response is None:
         return response

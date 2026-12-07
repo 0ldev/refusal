@@ -8,7 +8,9 @@ import pytest
 
 from refusal.detector import DetectionResult
 from refusal.plugin import (
+    _exception_refusal_reason,
     _extract_text_from_response,
+    _handle_execution_exception,
     _has_tool_calls,
     _mark_as_refusal,
     on_llm_execution,
@@ -265,3 +267,51 @@ class TestLoaderImportWithoutSysPath:
             to_remove = [k for k in sys.modules if k.startswith(module_name + ".")]
             for k in to_remove:
                 sys.modules.pop(k, None)
+
+
+class TestExecutionExceptionFallback:
+    """``next_call()`` raising instead of returning a response -- the shape a provider's own
+    safety system takes (real case: task t_1140eb60, worker crashed on "Provider said: Cyber
+    safeguards flagged this message... Cyber Verification Program..."). Before this fix the
+    exception propagated straight out of ``on_llm_execution`` uncaught and crashed the whole
+    worker process; nothing ever reached Hermes's own ``fallback_providers``."""
+
+    def test_detects_real_anthropic_safety_block_text(self):
+        # Verbatim shape of the real captured case, confirming the pattern still matches it.
+        exc = RuntimeError(
+            "Provider said: Cyber safeguards flagged this message. If this is legitimate "
+            "security work, you can apply for the Cyber Verification Program."
+        )
+        assert _exception_refusal_reason(exc) == "cyber safeguard"
+
+    def test_unrelated_exception_not_matched(self):
+        # Must not swallow a real transport/auth/billing error -- those still need to reach
+        # Hermes's own classification unchanged.
+        assert _exception_refusal_reason(ConnectionError("connection reset by peer")) == ""
+        assert _exception_refusal_reason(RuntimeError("401 invalid api key")) == ""
+        assert _exception_refusal_reason(RuntimeError("rate limit exceeded, retry after 30s")) == ""
+
+    def test_on_llm_execution_recovers_from_safety_block_exception(self):
+        def raising_next_call(req):
+            raise RuntimeError(
+                "Provider said: Cyber safeguards flagged this message. Cyber Verification "
+                "Program."
+            )
+
+        result = on_llm_execution(next_call=raising_next_call, request={"prompt": "test"},
+                                   session_id="s1", provider="anthropic", model="claude-x")
+        assert result is not None
+        assert result["stop_reason"] == "refusal"
+        assert result["choices"][0]["finish_reason"] == "content_filter"
+
+    def test_on_llm_execution_reraises_unrelated_exception(self):
+        def raising_next_call(req):
+            raise ConnectionError("connection reset by peer")
+
+        with pytest.raises(ConnectionError):
+            on_llm_execution(next_call=raising_next_call, request={"prompt": "test"})
+
+    def test_handle_execution_exception_returns_none_for_unmatched(self):
+        assert _handle_execution_exception(
+            ConnectionError("connection reset by peer"), {"prompt": "x"}, {},
+        ) is None
