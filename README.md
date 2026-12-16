@@ -70,6 +70,8 @@ The retry preprompt and its controls are plugin settings under `plugins.entries.
 | `arm_on_native_refusal` | bool | `true` | Also arm on provider-signalled refusals. |
 | `persist_state` | bool | `false` | Keep armed levels in Hermes's plugin state so they survive a restart and are shared between processes. See [Persistence](#persistence-optional). |
 | `max_armed_sessions` | int ≥ 1 | `1024` | How many armed sessions are tracked at once. |
+| `direct_fallback_enabled` | bool | `true` | Local (W149): on/off switch for the direct fallback, read live (no reload). |
+| `direct_fallback_handback` | bool | `false` | Local (W149): when the direct-fallback model finishes its tool steps, hand the turn back to the primary (once per turn; kept on the fallback if the primary refuses again). Read live. |
 | `direct_fallback_model` | string | empty | Local (W149): with `direct_fallback_base_url`, re-send a refused request to this model instead of `fallback_providers`; the rest of the turn stays on it. |
 | `direct_fallback_base_url` | string | empty | Local (W149): OpenAI-compatible base URL for `direct_fallback_model`. |
 | `direct_fallback_key_env` | string | empty | Local (W149): env var holding that endpoint's API key. |

@@ -14,25 +14,46 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
-_cfg: dict[str, Any] = {"model": "", "base_url": "", "key_env": "", "timeout": 600.0}
+_cfg: dict[str, Any] = {"model": "", "base_url": "", "key_env": "", "timeout": 600.0, "handback": False, "enabled": True}
 _turns: dict[str, str] = {}  # session_id -> turn_id routed direct
+_handed_back: dict[str, str] = {}  # session_id -> turn_id already handed back once
 _lock = threading.Lock()
 _client = None
 _MSG_KEYS = ("role", "content", "tool_calls", "tool_call_id", "name")
 _PASS_KEYS = ("tools", "tool_choice", "max_tokens", "max_completion_tokens", "parallel_tool_calls")
 
 
-def configure(ctx: Any) -> None:
-    global _client
+_ctx: Any = None
+_loaded_at = 0.0
+_REFRESH_SECONDS = 5.0
+
+
+def _flag(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip():
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return default
+
+
+def _load() -> None:
+    """(Re)read the settings; called at register and at most every few seconds afterwards, so
+    `hermes config set plugins.entries.refusal.settings.direct_fallback_*` takes effect without a reload."""
+    global _client, _loaded_at
+    ctx = _ctx
     def get(key: str, default: Any) -> Any:
         try:
             return ctx.get_config(key, default)
         except Exception:
             return default
+    before = (_cfg["model"], _cfg["base_url"], _cfg["key_env"], _cfg["timeout"])
+    _cfg["enabled"] = _flag(get("direct_fallback_enabled", True), True)
+    _cfg["handback"] = _flag(get("direct_fallback_handback", False), False)
     _cfg["model"] = str(get("direct_fallback_model", "") or "").strip()
     _cfg["base_url"] = str(get("direct_fallback_base_url", "") or "").strip()
     _cfg["key_env"] = str(get("direct_fallback_key_env", "") or "").strip()
@@ -40,13 +61,28 @@ def configure(ctx: Any) -> None:
         _cfg["timeout"] = float(get("direct_fallback_timeout", 600) or 600)
     except (TypeError, ValueError):
         _cfg["timeout"] = 600.0
-    _client = None
-    if enabled():
-        logger.info("refusal direct fallback -> %s @ %s", _cfg["model"], _cfg["base_url"])
+    if before != (_cfg["model"], _cfg["base_url"], _cfg["key_env"], _cfg["timeout"]):
+        _client = None
+    _loaded_at = time.monotonic()
+
+
+def configure(ctx: Any) -> None:
+    global _ctx
+    _ctx = ctx
+    _load()
+    if _cfg["model"] and _cfg["base_url"]:
+        logger.info("refusal direct fallback -> %s @ %s (enabled=%s, handback=%s)",
+                    _cfg["model"], _cfg["base_url"], _cfg["enabled"], _cfg["handback"])
+
+
+def _fresh() -> None:
+    if _ctx is not None and time.monotonic() - _loaded_at >= _REFRESH_SECONDS:
+        _load()
 
 
 def enabled() -> bool:
-    return bool(_cfg["model"] and _cfg["base_url"])
+    _fresh()
+    return bool(_cfg["enabled"] and _cfg["model"] and _cfg["base_url"])
 
 
 def applies(kwargs: Any) -> bool:
@@ -67,6 +103,29 @@ def mark_turn(session_id: str, turn_id: str) -> None:
             _turns[session_id] = turn_id
             while len(_turns) > 1024:
                 _turns.pop(next(iter(_turns)))
+
+
+def has_tool_calls(resp: Any) -> bool:
+    choice = resp.choices[0] if getattr(resp, "choices", None) else None
+    return bool(getattr(getattr(choice, "message", None), "tool_calls", None))
+
+
+def should_hand_back(resp: Any, session_id: str, turn_id: str) -> bool:
+    """Hand back when the takeover model is done (no tool calls) and this turn hasn't been handed back yet."""
+    _fresh()
+    if not _cfg["handback"] or has_tool_calls(resp):
+        return False
+    with _lock:
+        return _handed_back.get(session_id) != turn_id
+
+
+def release_turn(session_id: str, turn_id: str) -> None:
+    with _lock:
+        _turns.pop(session_id, None)
+        _handed_back.pop(session_id, None)
+        _handed_back[session_id] = turn_id
+        while len(_handed_back) > 1024:
+            _handed_back.pop(next(iter(_handed_back)))
 
 
 def turn_is_direct(session_id: str, turn_id: str) -> bool:

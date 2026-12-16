@@ -508,9 +508,14 @@ def on_llm_execution(**kwargs: Any) -> Any:
     session_id, turn_id = _session_id_from_context(kwargs), str(kwargs.get("turn_id") or "")
     if direct_fallback.applies(kwargs) and direct_fallback.turn_is_direct(session_id, turn_id):
         try:
-            return direct_fallback.call(request, session_id, "turn already routed")
+            direct_resp = direct_fallback.call(request, session_id, "turn already routed")
         except Exception as exc:
             logger.warning("refusal direct fallback failed, using primary: %s", exc)
+            direct_resp = None
+        if direct_resp is not None:
+            if not direct_fallback.should_hand_back(direct_resp, session_id, turn_id) or not next_call:
+                return direct_resp
+            return _hand_back(request, kwargs, next_call, direct_resp, session_id, turn_id)
     response = next_call(request) if next_call else None
 
     if response is None:
@@ -527,11 +532,38 @@ def on_llm_execution(**kwargs: Any) -> Any:
     elif detected and direct_fallback.applies(kwargs):
         try:
             replacement = direct_fallback.call(request, session_id, "refusal detected")
-            direct_fallback.mark_turn(session_id, turn_id)
+            if direct_fallback.has_tool_calls(replacement):
+                direct_fallback.mark_turn(session_id, turn_id)
             return replacement
         except Exception as exc:
             logger.warning("refusal direct fallback failed, using fallback_providers: %s", exc)
     return response
+
+
+def _hand_back(request: Any, kwargs: Any, next_call: Any, direct_resp: Any, session_id: str, turn_id: str) -> Any:
+    """W149 local: the takeover model finished its steps; give the turn back to the primary.
+
+    The primary gets the full history (including the takeover model's tool calls and results) and
+    continues or writes the final answer. If it refuses again, the takeover model's answer is kept.
+    One hand-back per turn: a later refusal in the same turn stays on the takeover model.
+    """
+    direct_fallback.release_turn(session_id, turn_id)
+    try:
+        primary = next_call(request)
+    except Exception as exc:
+        logger.warning("refusal hand-back: primary call failed, keeping takeover answer: %s", exc)
+        return direct_resp
+    try:
+        refused = primary is None or _inspect_response(request, primary, kwargs)
+    except Exception as exc:
+        logger.warning("refusal hand-back: inspection error, keeping primary answer: %s", exc)
+        refused = False
+    if refused:
+        logger.info("refusal hand-back: primary refused again; keeping takeover answer (session=%s)", session_id)
+        return direct_resp
+    logger.info("refusal hand-back: turn returned to primary model=%s (session=%s, tool_calls=%s)",
+                kwargs.get("model"), session_id, _has_tool_calls(primary))
+    return primary
 
 
 def _is_json_payload(text: str) -> bool:

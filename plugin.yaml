@@ -64,6 +64,16 @@ config_schema:
     default: 1024
     label: Max armed sessions
     description: "How many sessions with an active level are tracked at once; the least recently armed is forgotten first"
+  direct_fallback_enabled:
+    type: bool
+    default: true
+    label: Direct fallback switch (local W149)
+    description: "Turn the direct fallback on/off without removing its model settings. Read live (within ~5 s); no reload needed"
+  direct_fallback_handback:
+    type: bool
+    default: false
+    label: Hand back to the primary (local W149)
+    description: "When the direct-fallback model finishes its tool steps, give the turn back to the primary model with the full history; if the primary refuses again the fallback's answer is kept. Once per turn. Read live"
   direct_fallback_model:
     type: str
     default: ""

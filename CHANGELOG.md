@@ -5,6 +5,7 @@
 - Refusal patterns moved out of `patterns.py` into `refusal/patterns/*.txt` (one regex per line, `#` comments). Any `<category>.<name>.txt` in that directory is loaded alongside `<category>.txt`; invalid lines are logged and skipped.
 - Added Traditional/Simplified Chinese (`*.zh.txt`) and Japanese (`*.ja.txt`) patterns.
 - Direct fallback (`direct_fallback_model` / `_base_url` / `_key_env` / `_timeout`): a detected refusal on a `chat_completions` primary is re-sent (messages + tools) to one fixed OpenAI-compatible model and its answer replaces the refusal; the rest of the turn stays on that model. Off when unset; on failure, or when the refused call was already served by that model, Hermes's `fallback_providers` chain runs as before.
+- `direct_fallback_enabled` (on/off) and `direct_fallback_handback`: when the fallback model finishes its tool steps, the turn goes back to the primary with the full history (once per turn; if the primary refuses again the fallback's answer is kept). Both are read live, so toggling needs no reload.
 - A response that is entirely a valid JSON object/array is never classified as a refusal (structured outputs).
 
 ## 0.2.0
