@@ -70,6 +70,10 @@ The retry preprompt and its controls are plugin settings under `plugins.entries.
 | `arm_on_native_refusal` | bool | `true` | Also arm on provider-signalled refusals. |
 | `persist_state` | bool | `false` | Keep armed levels in Hermes's plugin state so they survive a restart and are shared between processes. See [Persistence](#persistence-optional). |
 | `max_armed_sessions` | int ≥ 1 | `1024` | How many armed sessions are tracked at once. |
+| `direct_fallback_model` | string | empty | Local (W149): with `direct_fallback_base_url`, re-send a refused request to this model instead of `fallback_providers`; the rest of the turn stays on it. |
+| `direct_fallback_base_url` | string | empty | Local (W149): OpenAI-compatible base URL for `direct_fallback_model`. |
+| `direct_fallback_key_env` | string | empty | Local (W149): env var holding that endpoint's API key. |
+| `direct_fallback_timeout` | int | `600` | Local (W149): request timeout in seconds. |
 
 Environment: `REFUSAL_PREPROMPT=0` (or `off`, `false`, `no`) disables arming and injection regardless of the settings. It is read at call time, so it works without a restart.
 
@@ -260,7 +264,9 @@ CHANGELOG.md           Release notes
 __init__.py            Plugin entry point (exports register)
 refusal/
   detector.py          RefusalDetector and DetectionResult
-  patterns.py          Compiled refusal, deflection and partial-answer patterns
+  patterns.py          Loads and compiles the pattern files below
+  patterns/            One regex per line: direct/policy/deflection/partial[.<name>].txt
+                       (shipped: English, *.zh.txt, *.ja.txt; add your own <category>.<name>.txt)
   preprompt.py         Per-api_mode system-prompt injection of the configured text
   plugin.py            register() and the llm_execution + llm_request middlewares
 tests/                 Detector, fallback and preprompt tests

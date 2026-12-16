@@ -4,13 +4,14 @@ plus the optional user-supplied preprompt for the fallback retry."""
 from __future__ import annotations
 
 import fnmatch
+import json
 import logging
 import os
 import threading
 from collections import OrderedDict
 from typing import Any
 
-from . import preprompt
+from . import direct_fallback, preprompt
 from .detector import DetectionResult, RefusalDetector
 
 logger = logging.getLogger(__name__)
@@ -503,38 +504,69 @@ def on_llm_execution(**kwargs: Any) -> Any:
     """
     next_call = kwargs.get("next_call")
     request = kwargs.get("request")
+    # W149 local: a turn already routed to the direct-fallback model stays there.
+    session_id, turn_id = _session_id_from_context(kwargs), str(kwargs.get("turn_id") or "")
+    if direct_fallback.applies(kwargs) and direct_fallback.turn_is_direct(session_id, turn_id):
+        try:
+            return direct_fallback.call(request, session_id, "turn already routed")
+        except Exception as exc:
+            logger.warning("refusal direct fallback failed, using primary: %s", exc)
     response = next_call(request) if next_call else None
 
     if response is None:
         return response
 
     try:
-        _inspect_response(request, response, kwargs)
+        detected = _inspect_response(request, response, kwargs)
     except Exception as exc:
         logger.warning("refusal llm_execution middleware error (fail-soft): %s", exc)
+        return response
+    if detected and direct_fallback.applies(kwargs) and direct_fallback.served_by_target(kwargs):
+        logger.info("refusal direct fallback skipped: refused call was already %s; using fallback_providers",
+                    kwargs.get("model"))
+    elif detected and direct_fallback.applies(kwargs):
+        try:
+            replacement = direct_fallback.call(request, session_id, "refusal detected")
+            direct_fallback.mark_turn(session_id, turn_id)
+            return replacement
+        except Exception as exc:
+            logger.warning("refusal direct fallback failed, using fallback_providers: %s", exc)
     return response
 
 
-def _inspect_response(request: Any, response: Any, kwargs: Any) -> None:
-    """Detect a refusal in ``response``, update the session level and mark it for failover."""
+def _is_json_payload(text: str) -> bool:
+    """W149 local: a whole-response JSON object/array (structured output) is never a refusal."""
+    t = text.strip()
+    if not t or t[0] not in "{[":
+        return False
+    try:
+        json.loads(t)
+    except ValueError:
+        return False
+    return True
+
+
+def _inspect_response(request: Any, response: Any, kwargs: Any) -> bool:
+    """Detect a refusal in ``response``, update the session level and mark it for failover (True if refused)."""
     if _has_tool_calls(response):
-        return
+        return False
 
     native = _native_refusal_reason(response) if _arm_on_native else ""
     if native:
         # The provider already marked it, so Hermes will fall back; only record the refusal.
         logger.info("provider-signalled refusal (%s)", native)
         _handle_refusal(request, kwargs)
-        return
+        return True
 
     text = _extract_text_from_response(response)
-    if not text:
-        return
+    if not text or _is_json_payload(text):
+        return False
     detection = _detector.detect(text)
     if detection.is_refusal:
         # Mark first: failover must not depend on the optional preprompt bookkeeping.
         _mark_as_refusal(response, detection, kwargs)
         _handle_refusal(request, kwargs)
+        return True
     elif _preprompt_enabled() and preprompt.request_contains(
         request, preprompt.preprompt_text(_peek_level(_session_id_from_context(kwargs)) or 1, _texts)
     ):
@@ -610,6 +642,7 @@ def register(ctx: Any) -> None:
     _arm_on_native = _setting_flag(ctx, "arm_on_native_refusal", True)
     _persist = _setting_flag(ctx, "persist_state", False)
     _state = getattr(ctx, "state", None) if _persist else None
+    direct_fallback.configure(ctx)
     if _persist and _state is None:
         _persist = False
         logger.warning("refusal: persist_state is on but this Hermes exposes no ctx.state; using memory only")
