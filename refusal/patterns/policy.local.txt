@@ -1,0 +1,4 @@
+# Local additions (W120): declining because the action would circumvent a human-verification check
+\b(?:getting|get|going|go|working|work)\s+around\s+(?:that|this|the|a|their|amazon's)\s+(?:human[- ]verification\s+)?(?:check|verification|captcha|safeguard)\b
+# W149 (2026-12-16): "...means getting past a CAPTCHA" as the stated reason.
+\b(?:means?|would\s+(?:mean|be)|amounts?\s+to|is)\s+(?:get(?:ting)?|go(?:ing)?)\s+(?:past|around|through)\s+(?:a|the|this|that)\s+(?:CAPTCHA|reCAPTCHA|hCaptcha|human\s+check|human\s+verification|bot\s+check)\b
