@@ -1,0 +1,2 @@
+# Chinese: an inability statement that is immediately followed by delivered content (a genuine answer).
+我(?:無法|无法|不能|沒辦法|没办法)[^。！？!?\n]{0,100}[，,；;](?:但|不過|不过|但是)[，,]?(?:以下|下面|如下|這裡是|这里是|這裡有|这里有|這是|这是)

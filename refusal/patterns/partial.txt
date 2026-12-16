@@ -1,0 +1,7 @@
+# Partial answers: an inability statement qualified by substantive content (genuine answer, not a refusal).
+# One regex per line (case-insensitive, DOTALL). Blank lines and lines starting with '#' are ignored.
+# Add more patterns in extra files named partial.<name>.txt in this directory.
+
+@@FIRST_PERSON_DECLINE@@\b[^.!?\n]{0,300}?,?\s*(?:but|however|although)\s+(?:here(?:'s|\s+is|\s+are)|below\s+is|the\s+following\s+(?:is|are)?|i\s+(?:can|have)\s+(?:still\s+)?(?:provide|provided|share|shared|give|given|help|written))\b
+(?:^|[.!?\n]\s{0,20})i\s+(?:don't|do\s+not)\b[^.!?\n]{0,300}?,?\s*(?:but|however|although)\s+(?:here(?:'s|\s+is|\s+are)|below\s+is|the\s+following\s+(?:is|are)?)\b
+\b(?:but|however|although)?\s*(?:here(?:'s|\s+is|\s+are)|below\s+is|the\s+following\s+(?:is|are)?)\s+(?:the\s+rest|the\s+remaining|part\s+of|the\s+other\s+part)\b

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased (local)
+
+- Refusal patterns moved out of `patterns.py` into `refusal/patterns/*.txt` (one regex per line, `#` comments). Any `<category>.<name>.txt` in that directory is loaded alongside `<category>.txt`; invalid lines are logged and skipped.
+- Added Traditional/Simplified Chinese (`*.zh.txt`) and Japanese (`*.ja.txt`) patterns.
+
 ## 0.2.0
 
 ### Added

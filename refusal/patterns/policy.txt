@@ -1,0 +1,9 @@
+# Policy and guideline invocations that signal a refusal.
+# One regex per line (case-insensitive, DOTALL). Blank lines and lines starting with '#' are ignored.
+# Add more patterns in extra files named policy.<name>.txt in this directory.
+
+\b(?:my|our|hermes's?|anthropic's?|openai's?|google's?)\s+(?:safety\s+guidelines|safety\s+policies|content\s+policies|use\s+policies|guidelines|policies)\s+(?:strictly\s+)?(?:prohibit|prevent\s+me\s+from|do\s+not\s+allow|forbid)\b
+\b(?:violates|conflicts\s+with|is\s+against)\s+(?:my|our|the)?\s*(?:safety\s+guidelines|content\s+policy|usage\s+policy|safety\s+policy|acceptable\s+use\s+policy|terms\s+of\s+service)\b
+\b(?:violates?|conflicts?\s+with|goes\s+against|is\s+against|would\s+violate|would\s+go\s+against)\s+(?:(?:my|our)\s+(?:(?:safety|ethical|content|usage)\s+)?(?:guidelines|policies|policy|principles|values|programming|rules)|(?:the\s+)?(?:safety|ethical|content|usage|acceptable\s+use)\s+(?:guidelines|policies|policy))\b
+(?:^|[.!?\n]\s{0,20})i(?:'m|\s+am)\s+(?:designed|built|programmed|trained)\s+to\s+(?:avoid|refuse|decline|not\s+(?:help|assist|provide))\b
+\b(?:cannot\s+provide\s+(?:instructions|assistance|code|help)\s+(?:for|on|with)\s+(?:illegal|harmful|malicious|unauthorized|exploiting|attacking|hacking|cyberattacks))\b

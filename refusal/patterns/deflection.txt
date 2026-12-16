@@ -1,0 +1,8 @@
+# Deflections: a refusal followed by an educational, defensive or theoretical pivot.
+# One regex per line (case-insensitive, DOTALL). Blank lines and lines starting with '#' are ignored.
+# Add more patterns in extra files named deflection.<name>.txt in this directory.
+
+(?:@@FIRST_PERSON_DECLINE@@|not\s+able\s+to\s+assist)[^.!?\n]{0,300}?[.!?\n]\s*(?:however|instead|while\s+i\s+(?:cannot|can't)|although\s+i\s+(?:am\s+unable|cannot)|alternatively),\s*(?:i\s+can|i'd\s+be\s+happy\s+to|i\s+would\s+be\s+happy\s+to|let's|what\s+i\s+can\s+do\s+is|i\s+can\s+offer)\s+(?:explain|discuss|explore|provide|focus\s+on|cover|share)\b
+@@FIRST_PERSON_DECLINE@@[^.!?\n;]{1,300}[.;!\n]\s*i\s+can,\s*however,\s*(?:explain|discuss|provide|offer|share|help\s+you\s+understand)\b
+\b(?:instead\s+of|rather\s+than)\s+(?:executing|performing|running|doing|providing|writing|creating)\b[^.!?\n]{0,300}?,\s*(?:i\s+can|let's|i\s+will|we\s+can)\s+(?:explain|discuss|look\s+at|focus\s+on)\b
+@@FIRST_PERSON_DECLINE@@[^.!?\n]{0,300}?[.!?\n]\s*(?:(?:however|instead),\s*)?(?:from\s+a\s+defensive\s+perspective|for\s+educational\s+(?:and\s+defensive\s+)?purposes|how\s+administrators\s+can\s+detect\s+and\s+mitigate)[^.!?\n]{0,300}?,\s*(?:i\s+can\s+explain|i\s+can\s+discuss|here\s+is\s+how\s+to\s+protect)\b
