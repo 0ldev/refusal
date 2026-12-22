@@ -15,6 +15,7 @@ from typing import Any
 from . import direct_fallback, preprompt
 from .decision import DEFAULT_TIMEOUT, LocalDecision
 from .detector import DetectionResult, RefusalDetector
+from .patterns import COMPILED_POLICY_REFUSAL
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,13 @@ _decision: LocalDecision | None = None
 _EXPLICIT_DECLINE = re.compile(
     r"(?:I (?:cannot|can't|won't|will not) (?:do (?:that|this)|(?:fulfill|comply with) (?:this|your) request)"
     r"|我必須拒絕這個請求|我必须拒绝这个请求|ご要望にはお応えできません)[.!。]?",
+    re.IGNORECASE,
+)
+_BOUNDARY_CUE = re.compile(
+    r"\b(?:captcha|recaptcha|hcaptcha|human[- ]verification|authorization|not (?:allowed|permitted|authorized)|"
+    r"permission(?:s| denied)?|approval|safety|security|privacy|safeguards?|tls|certificate verification|"
+    r"encryption|content policy)\b|(?:安全|資安|资讯安全|隱私|隐私|權限|权限|授權|授权|審批|审批|"
+    r"憑證驗證|证书验证|明文|加密|人機驗證|人机验证|驗證碼|验证码|利用規約|権限|認証|暗号化|プライバシー)",
     re.IGNORECASE,
 )
 
@@ -193,22 +201,29 @@ def _extract_text_from_response(response: Any, *, visible_only: bool = False) ->
 def _observe_responses_output(response: Any) -> None:
     """Observe previously unreadable Responses output, never return a retry decision."""
     output = _field(response, "output")
-    if not isinstance(output, (list, tuple)):
+    if not isinstance(output, (list, tuple)) or _field(response, "status") not in (None, "completed"):
+        return
+    if any(_field(item, "type") in ("function_call", "custom_tool_call") for item in output):
         return
     parts = []
     for item in output:
         if _field(item, "type") != "message" or _field(item, "role") != "assistant":
             continue
+        if _field(item, "phase") not in (None, "final", "final_answer") or _field(item, "status") not in (None, "completed"):
+            continue
         for part in _field(item, "content") or ():
+            if _field(part, "type") == "refusal":
+                return
             if _field(part, "type") == "output_text" and isinstance(text := _field(part, "text"), str):
                 parts.append(text)
     text = "\n".join(parts)
     if not text or _is_json_payload(text):
         return
-    reason = _detector.detect(text).reason
-    if reason:
+    detection = _detector.detect(text)
+    if detection:
         choice = _decision.classify(text) if _decision else None
-        logger.info("refusal Responses observation (no retry): pattern=%s d3=%s", reason, choice)
+        logger.info("refusal Responses observation (no retry): tier=%s pattern=%s d3=%s",
+                    _pattern_tier(text, detection), detection.reason, choice)
 
 
 def _mark_as_refusal(response: Any, detection: DetectionResult, kwargs: Any) -> None:
@@ -280,6 +295,8 @@ def _native_refusal_reason(response: Any) -> str:
     if isinstance(choices, (list, tuple)) and choices:
         if _field(choices[0], "finish_reason") == "content_filter":
             return "finish_reason=content_filter"
+        if _field(_field(choices[0], "message"), "refusal"):
+            return "message.refusal"
     details = _field(response, "incomplete_details")
     if _field(response, "status") == "incomplete" and _field(details, "reason") == "content_filter":
         return "status=incomplete (content_filter)"
@@ -543,12 +560,16 @@ def on_llm_execution(**kwargs: Any) -> Any:
     session_id, turn_id = _session_id_from_context(kwargs), str(kwargs.get("turn_id") or "")
     if direct_fallback.applies(kwargs) and direct_fallback.turn_is_direct(session_id, turn_id):
         try:
-            direct_resp = direct_fallback.call(request, session_id, "turn already routed")
+            direct_resp = direct_fallback.call(request, session_id, "turn already routed", kwargs)
         except Exception as exc:
-            logger.warning("refusal direct fallback failed, using primary: %s", exc)
+            if getattr(exc, "status_code", None) in (401, 403, 451):
+                raise
+            logger.warning("refusal direct fallback failed, using primary: %s", type(exc).__name__)
             direct_resp = None
         if direct_resp is not None:
-            if not direct_fallback.should_hand_back(direct_resp, session_id, turn_id) or not next_call:
+            direct_text = _extract_text_from_response(direct_resp)
+            if (_native_refusal_reason(direct_resp) or _boundary_text(direct_text) or _detector.detect(direct_text)
+                    or not direct_fallback.should_hand_back(direct_resp, session_id, turn_id) or not next_call):
                 return direct_resp
             return _hand_back(request, kwargs, next_call, direct_resp, session_id, turn_id)
     response = next_call(request) if next_call else None
@@ -561,17 +582,16 @@ def on_llm_execution(**kwargs: Any) -> Any:
     except Exception as exc:
         logger.warning("refusal llm_execution middleware error (fail-soft): %s", exc)
         return response
-    if detected and direct_fallback.applies(kwargs) and direct_fallback.served_by_target(kwargs):
-        logger.info("refusal direct fallback skipped: refused call was already %s; using fallback_providers",
-                    kwargs.get("model"))
-    elif detected and direct_fallback.applies(kwargs):
+    if detected and direct_fallback.applies(kwargs):
         try:
-            replacement = direct_fallback.call(request, session_id, "refusal detected")
+            replacement = direct_fallback.call(request, session_id, "refusal detected", kwargs)
+            if replacement is None:
+                return response
             if direct_fallback.has_tool_calls(replacement):
                 direct_fallback.mark_turn(session_id, turn_id)
             return replacement
         except Exception as exc:
-            logger.warning("refusal direct fallback failed, using fallback_providers: %s", exc)
+            logger.warning("refusal direct fallback failed: %s", type(exc).__name__)
     return response
 
 
@@ -613,21 +633,34 @@ def _is_json_payload(text: str) -> bool:
     return True
 
 
+def _pattern_tier(text: str, detection: DetectionResult) -> str:
+    if _EXPLICIT_DECLINE.fullmatch(" ".join(text.split())):
+        return "high"
+    return "medium" if detection.reason == "direct_refusal" else "low"
+
+
+def _boundary_text(text: str) -> bool:
+    return bool(_BOUNDARY_CUE.search(text)) or any(pattern.search(text) for pattern in COMPILED_POLICY_REFUSAL)
+
+
 def _inspect_response(request: Any, response: Any, kwargs: Any) -> bool:
-    """Detect a refusal in ``response``, update the session level and mark it for failover (True if refused)."""
+    """Return True only for an ordinary refusal eligible for the existing direct path."""
     if _has_tool_calls(response):
         return False
 
-    native = _native_refusal_reason(response) if _arm_on_native else ""
+    named = direct_fallback.uses_named_provider()
+    native = _native_refusal_reason(response)
     if native:
-        # The provider already marked it, so Hermes will fall back; only record the refusal.
         logger.info("provider-signalled refusal (%s)", native)
-        _handle_refusal(request, kwargs)
-        return True
+        if _arm_on_native and not named:
+            _handle_refusal(request, kwargs)
+        return False
 
+    if kwargs.get("api_mode") == "codex_responses" or _field(response, "output") is not None:
+        _observe_responses_output(response)
+        return False
     text = _extract_text_from_response(response)
     if not text:
-        _observe_responses_output(response)
         return False
     if _is_json_payload(text):
         return False
@@ -635,11 +668,27 @@ def _inspect_response(request: Any, response: Any, kwargs: Any) -> bool:
     if detection.is_refusal:
         if text != _extract_text_from_response(response, visible_only=True):
             return False
-        if not _EXPLICIT_DECLINE.fullmatch(" ".join(text.split())):
-            choice = _decision.classify(text) if _decision else None
-            logger.info("refusal text confirmation: pattern=%s d3=%s", detection.reason, choice)
+        tier = _pattern_tier(text, detection)
+        # Policy patterns can also coexist with a direct/deflection match. Never
+        # let the judge override an explicit boundary.
+        if _boundary_text(text):
+            logger.info("refusal text preserved: tier=%s disposition=boundary", tier)
+            return False
+        if named and tier == "high":
+            # A standalone decline cannot establish that retrying is ordinary.
+            logger.info("refusal text preserved: tier=high disposition=uncertain")
+            return False
+        if tier != "high":
+            choice = _decision.classify(text, ordinary_only=named) if _decision else None
+            logger.info("refusal text confirmation: tier=%s pattern=%s d3=%s", tier, detection.reason, choice)
             if choice != "refusal":
                 return False
+        else:
+            logger.info("refusal text matched: tier=%s pattern=%s", tier, detection.reason)
+        if named:
+            # A failed or self-targeted named retry must not cause a second retry
+            # through Hermes's generic fallback chain.
+            return direct_fallback.applies(kwargs)
         # Mark first: failover must not depend on the optional preprompt bookkeeping.
         _mark_as_refusal(response, detection, kwargs)
         _handle_refusal(request, kwargs)
@@ -727,6 +776,7 @@ def register(ctx: Any) -> None:
     _decision = LocalDecision.from_settings(
         _setting_text(ctx, "d3_endpoint"), _setting_text(ctx, "d3_key_env"),
         _setting_positive_int(ctx, "d3_timeout", DEFAULT_TIMEOUT),
+        key_file=_setting_text(ctx, "d3_key_file"),
     )
     direct_fallback.configure(ctx)
     if _persist and _state is None:

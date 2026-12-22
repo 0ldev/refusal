@@ -15,11 +15,13 @@ import logging
 import os
 import threading
 import time
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
-_cfg: dict[str, Any] = {"model": "", "base_url": "", "key_env": "", "timeout": 600.0, "handback": False, "enabled": True}
+_cfg: dict[str, Any] = {"model": "", "provider": "", "base_url": "", "key_env": "", "timeout": 600.0, "handback": False, "enabled": True}
 _turns: dict[str, str] = {}  # session_id -> turn_id routed direct
 _handed_back: dict[str, str] = {}  # session_id -> turn_id already handed back once
 _lock = threading.Lock()
@@ -54,9 +56,9 @@ def _load() -> None:
     before = (_cfg["model"], _cfg["base_url"], _cfg["key_env"], _cfg["timeout"])
     _cfg["enabled"] = _flag(get("direct_fallback_enabled", True), True)
     _cfg["handback"] = _flag(get("direct_fallback_handback", False), False)
-    _cfg["model"] = str(get("direct_fallback_model", "") or "").strip()
-    _cfg["base_url"] = str(get("direct_fallback_base_url", "") or "").strip()
-    _cfg["key_env"] = str(get("direct_fallback_key_env", "") or "").strip()
+    for name in ("model", "provider", "base_url", "key_env"):
+        value = get(f"direct_fallback_{name}", "")
+        _cfg[name] = value.strip() if isinstance(value, str) else ""
     try:
         _cfg["timeout"] = float(get("direct_fallback_timeout", 600) or 600)
     except (TypeError, ValueError):
@@ -70,9 +72,9 @@ def configure(ctx: Any) -> None:
     global _ctx
     _ctx = ctx
     _load()
-    if _cfg["model"] and _cfg["base_url"]:
-        logger.info("refusal direct fallback -> %s @ %s (enabled=%s, handback=%s)",
-                    _cfg["model"], _cfg["base_url"], _cfg["enabled"], _cfg["handback"])
+    if _cfg["model"] and (_cfg["provider"] or _cfg["base_url"]):
+        logger.info("refusal direct fallback configured (named=%s, enabled=%s, handback=%s)",
+                    bool(_cfg["provider"]), _cfg["enabled"], _cfg["handback"])
 
 
 def _fresh() -> None:
@@ -82,18 +84,60 @@ def _fresh() -> None:
 
 def enabled() -> bool:
     _fresh()
-    return bool(_cfg["enabled"] and _cfg["model"] and _cfg["base_url"])
+    return bool(_cfg["enabled"] and _cfg["model"] and (_cfg["provider"] or _cfg["base_url"]))
+
+
+def uses_named_provider() -> bool:
+    _fresh()
+    return bool(_cfg["provider"])
 
 
 def applies(kwargs: Any) -> bool:
     return enabled() and str(kwargs.get("api_mode") or "chat_completions") == "chat_completions"
 
 
-def served_by_target(kwargs: Any) -> bool:
-    """True when the refused call already went to the direct-fallback model (retrying it is pointless)."""
-    model = str(kwargs.get("model") or "").strip().lower()
-    base = str(kwargs.get("base_url") or "").strip().rstrip("/").lower()
-    return model == _cfg["model"].lower() or (bool(base) and base == _cfg["base_url"].rstrip("/").lower())
+def _same_target(context: Any, request: dict, model: str) -> bool:
+    # Keep the existing same-model exclusion, even across endpoint aliases.
+    # A shared proxy URL alone says nothing about which model handled the call.
+    models = {str(value or "").strip().casefold() for value in (context.get("model"), request.get("model"))}
+    return model.casefold() in models
+
+
+def _named_client(provider: str, model: str, timeout: float) -> Any:
+    from agent.ssl_verify import resolve_httpx_verify
+    from hermes_cli.config import get_custom_provider_tls_settings
+    from hermes_cli.route_identity import normalize_route_base_url
+    from hermes_cli.runtime_provider import frozen_runtime_config, load_config, resolve_runtime_provider
+    from hermes_cli.runtime_provider_custom import named_custom_provider_config_path
+    from openai import DefaultHttpxClient, OpenAI
+
+    config = load_config()
+    path = named_custom_provider_config_path(provider, config) if provider.startswith("custom:") else None
+    if not path:
+        raise ValueError("named direct fallback provider not configured")
+    entry = config[path[0]][path[1]]
+    base_url = str(entry.get("api") or entry.get("url") or entry.get("base_url") or "").strip()
+    parsed = urlsplit(base_url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.query or parsed.fragment:
+        raise ValueError("named direct fallback needs a verified HTTPS endpoint")
+
+    # Look up TLS on the exact named entry, not whichever provider shares its URL.
+    tls = get_custom_provider_tls_settings(base_url, custom_providers=[{**entry, "base_url": base_url}])
+    ca = tls.get("ssl_ca_cert")
+    if tls.get("ssl_verify") is False or (ca and not Path(ca).expanduser().is_file()):
+        raise ValueError("named direct fallback has invalid TLS settings")
+    verify = resolve_httpx_verify(ca_bundle=ca, ssl_verify=tls.get("ssl_verify"), base_url=base_url)
+    if verify is False:
+        raise ValueError("named direct fallback requires TLS verification")
+    with frozen_runtime_config(config):
+        runtime = resolve_runtime_provider(requested=provider, target_model=model)
+    if (runtime.get("provider") != "custom" or runtime.get("api_mode") != "chat_completions"
+            or normalize_route_base_url(runtime.get("base_url")) != normalize_route_base_url(base_url)
+            or not runtime.get("api_key")):
+        raise ValueError("named direct fallback did not resolve to the configured Chat Completions route")
+    return OpenAI(base_url=runtime["base_url"], api_key=runtime["api_key"], timeout=timeout,
+                  default_headers=runtime.get("extra_headers"), max_retries=0,
+                  http_client=DefaultHttpxClient(verify=verify, follow_redirects=False))
 
 
 def mark_turn(session_id: str, turn_id: str) -> None:
@@ -144,7 +188,7 @@ def _sanitize_content(content: Any) -> Any:
     return content
 
 
-def _build(request: dict) -> dict:
+def _build(request: dict, model: str) -> dict:
     msgs = []
     for m in request.get("messages") or []:
         if not isinstance(m, dict):
@@ -155,26 +199,39 @@ def _build(request: dict) -> dict:
         elif mm.get("role") == "assistant":
             mm["content"] = ""
         msgs.append(mm)
-    body = {"model": _cfg["model"], "messages": msgs, "stream": False}
+    body = {"model": model, "messages": msgs, "stream": False}
     for k in _PASS_KEYS:
         if request.get(k) is not None:
             body[k] = request[k]
     return body
 
 
-def call(request: Any, session_id: str, why: str) -> Any:
-    """Re-send ``request`` to the direct-fallback endpoint; returns a ChatCompletion or raises."""
+def call(request: Any, session_id: str, why: str, context: Any) -> Any:
+    """Re-send to the configured route, or return None when already served by the target."""
     global _client
     if not isinstance(request, dict):
         raise TypeError("request is not a dict")
-    if _client is None:
+    model, provider, base_url, timeout = (_cfg[k] for k in ("model", "provider", "base_url", "timeout"))
+    if _same_target(context, request, model):
+        return None
+    if provider:
+        client = _named_client(provider, model, timeout)
+    else:
         from openai import OpenAI
-        key = os.environ.get(_cfg["key_env"], "") if _cfg["key_env"] else ""
-        _client = OpenAI(base_url=_cfg["base_url"], api_key=key or "none", timeout=_cfg["timeout"], max_retries=0)
-    body = _build(request)
+        if _client is None:
+            key = os.environ.get(_cfg["key_env"], "") if _cfg["key_env"] else ""
+            _client = OpenAI(base_url=base_url, api_key=key or "none", timeout=timeout, max_retries=0)
+        client = _client
+    if client is None:
+        return None
+    body = _build(request, model)
     logger.warning("refusal direct fallback: %s -> model=%s (session=%s, messages=%d, tools=%d)",
-                   why, _cfg["model"], session_id, len(body["messages"]), len(body.get("tools") or []))
-    resp = _client.chat.completions.create(**body)
+                   why, model, session_id, len(body["messages"]), len(body.get("tools") or []))
+    try:
+        resp = client.chat.completions.create(**body)
+    finally:
+        if provider:
+            client.close()
     choice = resp.choices[0] if resp.choices else None
     logger.info("refusal direct fallback answered: model=%s finish=%s tool_calls=%d",
                 getattr(resp, "model", ""), getattr(choice, "finish_reason", None),

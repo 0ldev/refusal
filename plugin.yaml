@@ -32,6 +32,11 @@ config_schema:
     default: ""
     label: D3 API key environment variable
     description: "Optional name of the variable holding the local endpoint's Bearer key"
+  d3_key_file:
+    type: str
+    default: ""
+    label: D3 local API key file
+    description: "Path to an existing local Bearer credential file. Takes precedence over d3_key_env; failure leaves the reply unchanged"
   d3_timeout:
     type: int
     default: 30
@@ -93,7 +98,12 @@ config_schema:
     type: str
     default: ""
     label: Direct fallback model (local W149)
-    description: "When set with direct_fallback_base_url, a detected refusal is re-sent to this model on that OpenAI-compatible endpoint instead of fallback_providers; the rest of the turn stays there. chat_completions primaries only"
+    description: "Target model for a direct retry of an eligible ordinary refusal. Chat Completions primaries only"
+  direct_fallback_provider:
+    type: str
+    default: ""
+    label: Direct fallback named provider
+    description: "Existing Hermes custom:<name> Chat Completions provider with verified HTTPS. Uses its credentials and CA, not direct_fallback_base_url or direct_fallback_key_env"
   direct_fallback_base_url:
     type: str
     default: ""

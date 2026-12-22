@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import http.client
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock, MagicMock
@@ -168,7 +167,7 @@ class TestOnLlmExecutionMiddleware:
         ]
         conn = Mock()
         conn.getresponse.side_effect = [*responses, *responses[1:], TimeoutError()]
-        monkeypatch.setattr(http.client, "HTTPConnection", Mock(return_value=conn))
+        monkeypatch.setattr("refusal.decision.HTTPConnection", Mock(return_value=conn))
         settings = {"d3_endpoint": "http://192.168.0.1:8742/v1/systemone"}
         register(SimpleNamespace(get_config=settings.get))
         monkeypatch.setattr(plugin.direct_fallback, "applies", lambda _: False)

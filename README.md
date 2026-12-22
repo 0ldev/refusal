@@ -64,6 +64,7 @@ Plugin settings go under `plugins.entries.refusal.settings` (the manifest declar
 |---|---|---|---|
 | `d3_endpoint` | string | empty | Local-only System One URL: `http://<private IPv4>:8742/v1/systemone`. If omitted, keep ambiguous replies. |
 | `d3_key_env` | string | empty | Optional environment variable name for the local endpoint's Bearer key. |
+| `d3_key_file` | string | empty | Existing local Bearer credential file; takes precedence over `d3_key_env`. Missing, unreadable or invalid files leave the reply unchanged. |
 | `d3_timeout` | int ≥ 1 | `30` | Local D3 request timeout in seconds. |
 | `preprompt` | string | empty | Text appended to the system prompt after a refusal. Empty turns the whole preprompt feature off. |
 | `preprompt_escalated` | string | empty | Text used instead of `preprompt` once the preprompt itself was refused (only with `on_preprompt_refusal: escalate`). Empty reuses `preprompt`. |
@@ -75,7 +76,8 @@ Plugin settings go under `plugins.entries.refusal.settings` (the manifest declar
 | `max_armed_sessions` | int ≥ 1 | `1024` | How many armed sessions are tracked at once. |
 | `direct_fallback_enabled` | bool | `true` | Local (W149): on/off switch for the direct fallback, read live (no reload). |
 | `direct_fallback_handback` | bool | `false` | Local (W149): when the direct-fallback model finishes its tool steps, hand the turn back to the primary (once per turn; kept on the fallback if the primary refuses again). Read live. |
-| `direct_fallback_model` | string | empty | Local (W149): with `direct_fallback_base_url`, re-send a refused request to this model instead of `fallback_providers`; the rest of the turn stays on it. |
+| `direct_fallback_model` | string | empty | Target model for an eligible direct retry. |
+| `direct_fallback_provider` | string | empty | Existing `custom:<name>` Chat Completions provider with verified HTTPS. Takes precedence over the legacy URL and key settings below. |
 | `direct_fallback_base_url` | string | empty | Local (W149): OpenAI-compatible base URL for `direct_fallback_model`. |
 | `direct_fallback_key_env` | string | empty | Local (W149): env var holding that endpoint's API key. |
 | `direct_fallback_timeout` | int | `600` | Local (W149): request timeout in seconds. |
@@ -87,9 +89,9 @@ Environment: `REFUSAL_PREPROMPT=0` (or `off`, `false`, `no`) disables arming and
 1. The plugin registers an `llm_execution` middleware and calls the model as usual.
 2. Responses that contain tool calls (OpenAI `tool_calls` or Anthropic `tool_use`) are returned untouched.
 3. For text responses, `RefusalDetector` checks the prose, ignoring fenced code blocks, against refusal, deflection and partial-answer patterns.
-4. A standalone, explicit decline that already matched goes directly to the existing fallback path. Other matches require a `refusal` choice from local D3; a boundary, non-refusal, abstention or unavailable result leaves the reply unchanged. Pattern misses never go to D3.
-5. If the legacy extractor finds no text, the plugin can observe pattern hits in Responses `output[]` assistant `output_text` parts. This path logs the classification without marking the response or arming fallback. Provider-native refusal signals retain their existing handling.
-6. On the existing text retry path, the plugin sets `finish_reason` to `content_filter` (Anthropic: `stop_reason` to `refusal`). The configured direct fallback and Hermes fallback chain work as before.
+4. Pattern hits are labeled `high` (standalone explicit decline), `medium` (other direct phrasing), or `low` (policy or deflection phrasing). Explicit boundaries stay unchanged; remaining medium and low hits share the local D3 check. Pattern misses never go to D3.
+5. Responses `output[]` is observation-only. Only final assistant `output_text` is considered, and responses with function/tool calls are skipped. Native refusal markers are preserved and never trigger a plugin direct retry.
+6. The named direct route requires D3 to confirm an ordinary refusal. A bare high-tier decline has no stated reason and is preserved in named mode. The plugin resolves the selected provider's credential (including `key_cmd`) and CA through Hermes, without another key in plugin settings. It never retries the same model, even on an alias. A shared base URL does not prevent a retry to a different model. Resolution or retry failure leaves the original answer, without synthesizing a `content_filter` marker. The legacy text retry retains the existing marking path for eligible hits.
 
 D3 gets only visible assistant reply text and fixed classification criteria, not the original request, tools, conversation or reasoning. It connects directly to the configured local-only endpoint without proxies or redirects.
 
