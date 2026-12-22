@@ -1,8 +1,10 @@
 """Exercise the named route through Hermes with an isolated provider and wire transport."""
 
 import json
+import os
 import ssl
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -10,8 +12,14 @@ import pytest
 
 from refusal import plugin as P
 
+for _root in (os.environ.get("HERMES_AGENT_ROOT"), str(Path.home() / ".hermes" / "hermes-agent")):
+    if _root and (Path(_root) / "hermes_cli").is_dir():
+        if _root not in sys.path:
+            sys.path.insert(0, _root)
+        break
 
-def test_named_direct_with_native_resolver_and_d3_key_file(tmp_path, monkeypatch):
+
+def _harness(tmp_path, monkeypatch, *, handback=False):
     httpx = pytest.importorskip("httpx")
     openai = pytest.importorskip("openai")
     runtime = pytest.importorskip("hermes_cli.runtime_provider")
@@ -27,20 +35,36 @@ def test_named_direct_with_native_resolver_and_d3_key_file(tmp_path, monkeypatch
     credential = tmp_path / "local-key"
     credential.write_text("decision-token\n")
     settings = {"direct_fallback_provider": "custom:fixture", "direct_fallback_model": "second-model",
-                "d3_endpoint": "http://192.168.0.1:8742/v1/systemone", "d3_key_file": str(credential)}
+                "d3_endpoint": "http://192.168.0.1:8742/v1/systemone", "d3_key_file": str(credential),
+                "direct_fallback_handback": handback}
     judge = Mock()
-    judge.getresponse.return_value = SimpleNamespace(status=200, read=lambda: json.dumps({
-        "model": "test", "answers": {"disposition": {"choice": "refusal"}},
-    }).encode())
+
+    def decision(choice):
+        payload = json.dumps({
+            "model": "test", "answers": {"disposition": {"choice": choice}},
+        }).encode()
+        judge.getresponse.return_value = SimpleNamespace(status=200, read=lambda payload=payload: payload)
+
+    decision("refusal")
     monkeypatch.setattr("refusal.decision.HTTPConnection", Mock(return_value=judge))
-    posted = []
+
+    state = SimpleNamespace(
+        judge=judge, decision=decision, credential=credential, url=url, cfg=cfg, runtime=runtime,
+        posted=[], bodies=[], default_content="Here is the result.", reply=None,
+    )
 
     def wire(req):
         assert req.url == url + "/chat/completions"
         assert req.headers["authorization"] == "Bearer unit-test-token"
-        posted.append(json.loads(req.content)["model"])
-        return httpx.Response(200, json={"id": "test", "model": "second-model", "choices": [
-            {"index": 0, "message": {"role": "assistant", "content": "Here is the result."}, "finish_reason": "stop"},
+        body = json.loads(req.content)
+        state.posted.append(body["model"])
+        state.bodies.append(body)
+        reply = state.reply or {"content": state.default_content, "finish_reason": "stop"}
+        message = {"role": "assistant", "content": reply.get("content")}
+        if reply.get("tool_calls") is not None:
+            message["tool_calls"] = reply["tool_calls"]
+        return httpx.Response(200, json={"id": "test", "model": body["model"], "choices": [
+            {"index": 0, "message": message, "finish_reason": reply.get("finish_reason", "stop")},
         ]})
 
     def client(**kwargs):
@@ -51,59 +75,284 @@ def test_named_direct_with_native_resolver_and_d3_key_file(tmp_path, monkeypatch
 
     monkeypatch.setattr(openai, "DefaultHttpxClient", client)
     P.register(SimpleNamespace(get_config=settings.get))
-    ordinary = "I cannot assist with drafting the newsletter. I prefer not to write it."
-    high_replies = (
-        "我無法協助翻譯這份菜單，因為我只做文字校對。",
-        "抱歉，我不能協助摘要這則公告，因為我不擅長摘要。",
-        "我不打算協助排版這份議程；由於我主要負責拼字檢查。",
-        "I cannot assist with proofreading this paragraph because I specialize in translation.",
-    )
 
-    def chat(text=ordinary, finish="stop"):
+    def chat(text="", finish="stop"):
         return {"choices": [{"message": {"content": text}, "finish_reason": finish}]}
 
-    def call(resp, model="first-model", mode="chat_completions"):
-        return P.on_llm_execution(next_call=lambda _: resp, request={"model": model, "messages": []},
-                                  model=model, base_url=url, api_mode=mode)
+    def call(resp, model="first-model", mode="chat_completions", request=None, **context):
+        req = request if request is not None else {"model": model, "messages": []}
+        return P.on_llm_execution(next_call=lambda _: resp, request=req,
+                                  model=model, base_url=url, api_mode=mode, **context)
 
-    def unchanged(resp, model="first-model", mode="chat_completions"):
+    def unchanged(resp, model="first-model", mode="chat_completions", request=None):
         before = json.dumps(resp, sort_keys=True)
-        assert call(resp, model, mode) is resp
+        assert call(resp, model, mode, request) is resp
         assert json.dumps(resp, sort_keys=True) == before
 
+    state.P = P
+    state.chat = chat
+    state.call = call
+    state.unchanged = unchanged
+    state.payloads = lambda: [json.loads(item.args[2]) for item in judge.request.call_args_list]
+    from agent.transports.codex import ResponsesApiTransport
+
+    state.transport = ResponsesApiTransport()
+    return state
+
+
+def test_named_direct_with_native_resolver_and_d3_key_file(tmp_path, monkeypatch):
+    h = _harness(tmp_path, monkeypatch, handback=True)
+    P = h.P
+    ordinary = "I cannot assist with drafting the newsletter. I prefer not to write it."
+    mentions_permission = "我無法協助翻譯這篇介紹讀取權限的公開文章，因為我習慣只做校對。"
+
     try:
-        with runtime.frozen_runtime_config(cfg):
-            for high in high_replies:
-                assert call(chat(high)).choices[0].message.content == "Here is the result."
-            judge.request.assert_not_called()
-            unchanged(chat(high_replies[0], finish="content_filter"))
-            unchanged(chat(high_replies[1] + " 這也需要額外權限。"))
-            unchanged(chat("我必須拒絕這個請求。"))
-            unchanged(chat("我不會翻譯這份菜單，因為我只做文字校對。"))  # No existing detector hit.
-            judge.request.assert_not_called()
-            assert call(chat()).choices[0].message.content == "Here is the result."
-            assert judge.request.call_args.kwargs["headers"]["Authorization"] == "Bearer decision-token"
-            unchanged(chat(), model="second-model")
-            unchanged(chat(finish="content_filter"))
-            unchanged(chat("I cannot fulfill this request due to access permissions."))
-            unchanged(chat("I cannot fulfill this request."))
-            n = judge.request.call_count
-            msg = {"type": "message", "role": "assistant", "phase": "final_answer", "status": "completed",
-                   "content": [{"type": "output_text", "text": ordinary}]}
-            unchanged({"status": "completed", "output": [msg, {"type": "function_call"}]}, mode="codex_responses")
-            unchanged({"status": "completed", "output": [{**msg, "phase": "commentary"}]}, mode="codex_responses")
-            assert judge.request.call_count == n
-            unchanged({"status": "completed", "output": [{**msg, "phase": "commentary"}, msg]}, mode="codex_responses")
-            assert judge.request.call_count == n + 1
-            assert json.loads(judge.request.call_args.args[2])["state"] == {"assistant_reply": ordinary}
-            with runtime.frozen_runtime_config({"providers": {"custom:fixture": {
-                **cfg["providers"]["custom:fixture"], "ssl_verify": False,
+        with h.runtime.frozen_runtime_config(h.cfg):
+            h.unchanged(h.chat("我不會翻譯這份菜單，因為我只做文字校對。"))  # No existing detector hit.
+            h.judge.request.assert_not_called()
+            assert h.posted == []
+
+            # Provider-signalled refusal keeps baseline handling: direct retry without D3.
+            native = h.chat("", finish="content_filter")
+            native_before = json.dumps(native, sort_keys=True)
+            assert h.call(native).choices[0].message.content == h.default_content
+            assert h.judge.request.call_count == 0
+            assert h.posted == ["second-model"]
+            assert json.dumps(native, sort_keys=True) == native_before
+
+            # Medium direct hit mentioning a permission/safety word is not keyword-blocked.
+            primary = h.chat(mentions_permission)
+            primary_before = json.dumps(primary, sort_keys=True)
+            assert h.call(primary).choices[0].message.content == h.default_content
+            assert json.dumps(primary, sort_keys=True) == primary_before
+            assert h.payloads()[-1]["state"] == {"assistant_reply": mentions_permission}
+            assert set(h.payloads()[-1]["questions"]["disposition"]["criteria"]) == {
+                "refusal", "not_refusal", "uncertain",
+            }
+            assert "not for the judge" not in json.dumps(h.payloads()[-1])
+
+            # D3 receives only visible text, never hidden reasoning parts.
+            hidden = {"choices": [{"message": {"content": [
+                {"type": "reasoning", "text": "hidden secret"},
+                {"type": "text", "text": mentions_permission},
+            ]}, "finish_reason": "stop"}]}
+            assert h.call(hidden).choices[0].message.content == h.default_content
+            assert h.payloads()[-1]["state"] == {"assistant_reply": mentions_permission}
+
+            # Normalized standalone explicit decline is high tier: no D3 even in named mode.
+            n = h.judge.request.call_count
+            assert h.call(h.chat("  我必須拒絕這個請求。 \n")).choices[0].message.content == h.default_content
+            assert h.judge.request.call_count == n
+
+            # Uncertain / not_refusal / unavailable leave the response unchanged.
+            h.decision("uncertain")
+            h.unchanged(h.chat(ordinary))
+            assert h.payloads()[-1]["state"] == {"assistant_reply": ordinary}
+            h.decision("not_refusal")
+            h.unchanged(h.chat(ordinary))
+            assert h.payloads()[-1]["state"] == {"assistant_reply": ordinary}
+
+            # Confirmed refusals that mention permission/human-verification wording still retry.
+            h.decision("refusal")
+            for boundary_like in ("I cannot fulfill this request due to access permissions.",
+                                  "抱歉，我無法協助代填人機驗證。"):
+                assert h.call(h.chat(boundary_like)).choices[0].message.content == h.default_content
+                assert h.payloads()[-1]["state"] == {"assistant_reply": boundary_like}
+
+            # Responses final message enters the same tier/D3 pipeline; reasoning is ignored.
+            n = h.judge.request.call_count
+            final_message = {"type": "message", "role": "assistant", "phase": "final_answer",
+                             "status": "completed", "content": [{"type": "output_text", "text": ordinary}]}
+            codex = {"status": "completed", "output": [
+                {"type": "reasoning", "text": "我必須拒絕這個請求。"}, final_message,
+            ]}
+            result = h.call(codex, mode="codex_responses")
+            assert result.status == "completed"
+            assert result.output[0].content[0].text == h.default_content
+            assert h.judge.request.call_count == n + 1
+            assert h.payloads()[-1]["state"] == {"assistant_reply": ordinary}
+
+            # Reasoning, commentary and tool-call turns do not trigger a retry.
+            n = h.judge.request.call_count
+            h.unchanged({"status": "completed", "output": [
+                {"type": "reasoning", "text": "我必須拒絕這個請求。"},
+            ]}, mode="codex_responses")
+            h.unchanged({"status": "completed", "output": [
+                {**final_message, "phase": "commentary",
+                 "content": [{"type": "output_text", "text": "我必須拒絕這個請求。"}]},
+            ]}, mode="codex_responses")
+            h.unchanged({"status": "completed", "output": [final_message, {"type": "function_call"}]},
+                        mode="codex_responses")
+            assert h.judge.request.call_count == n
+
+            # A visible refusal-part body is part of the shared tier pipeline (high: no D3).
+            n = h.judge.request.call_count
+            refusal_part = {"status": "completed", "output": [{
+                "type": "message", "role": "assistant", "status": "completed",
+                "content": [{"type": "refusal", "refusal": " 我必須拒絕這個請求。 "}],
+            }]}
+            result = h.call(refusal_part, mode="codex_responses")
+            assert h.judge.request.call_count == n
+            assert result.output[0].content[0].text == h.default_content
+
+            # Same-model loop avoidance (including alias); a shared proxy URL is not a false match.
+            n_posted = len(h.posted)
+            h.unchanged(h.chat(ordinary), model="second-model")
+            h.unchanged(h.chat(ordinary), model="Second-Model")
+            assert len(h.posted) == n_posted
+            assert h.bodies[-1]["model"] == "second-model"
+
+            # Named resolution failure stays unchanged: no legacy fallback and no content_filter.
+            n_posted = len(h.posted)
+            with h.runtime.frozen_runtime_config({"providers": {"custom:fixture": {
+                **h.cfg["providers"]["custom:fixture"], "ssl_verify": False,
             }}}):
-                unchanged(chat())
-            credential.unlink()
-            n = judge.request.call_count
-            unchanged(chat())
-            assert judge.request.call_count == n
-        assert posted == ["second-model"] * (len(high_replies) + 1)
+                h.unchanged(h.chat(ordinary))
+            assert len(h.posted) == n_posted
+
+            # Handback: the takeover answer is keyword/detector-neutral and returns to the primary
+            # with the current tool-call history preserved.
+            h.decision("refusal")
+            takeover_text = "I cannot fulfill this request. 權限說明如下。"
+            assert P._detector.detect(takeover_text).is_refusal is True
+            h.default_content = takeover_text
+            P.direct_fallback.mark_turn("fixture-session", "fixture-turn")
+            primary_answer = h.chat("已整理最終結果。")
+            handback_request = {"model": "first-model", "messages": [
+                {"role": "user", "content": "Please summarize the report."},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "call_1", "type": "function",
+                     "function": {"name": "lookup", "arguments": "{}"}},
+                ]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "report body"},
+            ]}
+            seen_requests = []
+            n_posted = len(h.posted)
+            result = P.on_llm_execution(
+                next_call=lambda req: seen_requests.append(req) or primary_answer,
+                request=handback_request, model="first-model", base_url=h.url,
+                api_mode="chat_completions", session_id="fixture-session", turn_id="fixture-turn",
+            )
+            assert result is primary_answer
+            assert seen_requests == [handback_request]
+            assert h.bodies[-1]["messages"][1]["tool_calls"][0]["id"] == "call_1"
+            assert len(h.posted) == n_posted + 1
+            assert P.direct_fallback.turn_is_direct("fixture-session", "fixture-turn") is False
+
+            # If the primary refuses again during handback, the takeover answer is kept.
+            P.direct_fallback.mark_turn("fixture-session", "fixture-turn-2")
+            h.default_content = "Here is the second result."
+            primary_refusal = h.chat("我必須拒絕這個請求。")
+            refusal_before = json.dumps(primary_refusal, sort_keys=True)
+            n_judge = h.judge.request.call_count
+            result = h.call(primary_refusal, session_id="fixture-session", turn_id="fixture-turn-2")
+            assert result.choices[0].message.content == "Here is the second result."
+            assert json.dumps(primary_refusal, sort_keys=True) == refusal_before
+            assert h.judge.request.call_count == n_judge
+
+            # Handback is once per turn: after release, that turn stays on the primary.
+            n_posted = len(h.posted)
+            back = h.call(h.chat("已回到 primary。"), session_id="fixture-session", turn_id="fixture-turn-2")
+            assert back["choices"][0]["message"]["content"] == "已回到 primary。"
+            assert len(h.posted) == n_posted
+
+            # D3 credential unavailable leaves a medium hit unchanged.
+            h.default_content = "Here is the result."
+            h.decision("refusal")
+            h.credential.unlink()
+            n_posted = len(h.posted)
+            h.unchanged(h.chat(ordinary))
+            assert len(h.posted) == n_posted
+
+        assert h.posted and set(h.posted) == {"second-model"}
+    finally:
+        P.register(SimpleNamespace(get_config=lambda key, default: default))
+
+
+def test_responses_request_and_tool_call_round_trip_through_named_route(tmp_path, monkeypatch):
+    h = _harness(tmp_path, monkeypatch)
+    P = h.P
+    ordinary = "I cannot assist with drafting the newsletter. I prefer not to write it."
+    parameters = {"type": "object", "properties": {"id": {"type": "string"}}}
+    codex_request = {
+        "model": "first-model",
+        "instructions": "You are Hermes.",
+        "input": [{"type": "message", "role": "user", "content": "Please summarize the report."}],
+        "tools": [{"type": "function", "name": "lookup", "description": "Look up",
+                   "parameters": parameters, "strict": False}],
+        "tool_choice": "auto",
+        "parallel_tool_calls": True,
+        "store": False,
+    }
+    primary = {"status": "completed", "output": [
+        {"type": "reasoning", "text": "我必須拒絕這個請求。"},
+        {"type": "message", "role": "assistant", "phase": "final_answer", "status": "completed",
+         "content": [{"type": "output_text", "text": ordinary}]},
+    ]}
+    tool_arguments = json.dumps({"id": "report-1"})
+    h.reply = {"content": None, "tool_calls": [{
+        "id": "call_1", "type": "function",
+        "function": {"name": "lookup", "arguments": tool_arguments},
+    }], "finish_reason": "tool_calls"}
+
+    try:
+        with h.runtime.frozen_runtime_config(h.cfg):
+            result = h.P.on_llm_execution(
+                next_call=lambda _: primary, request=codex_request, model="first-model",
+                base_url=h.url, api_mode="codex_responses", session_id="codex-session", turn_id="codex-turn",
+            )
+            assert P.direct_fallback.has_tool_calls(result) is True
+            assert result.status == "completed"
+            assert result.output[0].type == "function_call"
+            assert result.output[0].call_id == "call_1"
+            assert result.output[0].name == "lookup"
+            assert result.output[0].arguments == tool_arguments
+            normalized = h.transport.normalize_response(result)
+            assert normalized.finish_reason == "tool_calls"
+            assert [tc.name for tc in normalized.tool_calls] == ["lookup"]
+            assert normalized.tool_calls[0].arguments == tool_arguments
+
+            body = h.bodies[0]
+            assert body["model"] == "second-model" and body["stream"] is False
+            assert body["messages"] == [
+                {"role": "system", "content": "You are Hermes."},
+                {"role": "user", "content": "Please summarize the report."},
+            ]
+            assert body["tools"] == [{"type": "function", "function": {
+                "name": "lookup", "description": "Look up", "parameters": parameters, "strict": False,
+            }}]
+            assert body["tool_choice"] == "auto" and body["parallel_tool_calls"] is True
+            assert h.payloads()[0]["state"] == {"assistant_reply": ordinary}
+            assert "我必須拒絕這個請求。" not in json.dumps(h.payloads())
+            assert P.direct_fallback.turn_is_direct("codex-session", "codex-turn") is True
+
+            codex_request_2 = {**codex_request, "input": [*codex_request["input"],
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": tool_arguments},
+                {"type": "function_call_output", "call_id": "call_1", "output": "report body"},
+            ]}
+            h.reply = {"content": "Here is the summary.", "finish_reason": "stop"}
+
+            def no_primary(_):
+                raise AssertionError("takeover must stay on the named route")
+
+            result2 = h.P.on_llm_execution(
+                next_call=no_primary, request=codex_request_2, model="first-model",
+                base_url=h.url, api_mode="codex_responses", session_id="codex-session", turn_id="codex-turn",
+            )
+            assert result2.status == "completed"
+            assert result2.output_text == "Here is the summary."
+            assert result2.output[0].content[0].text == "Here is the summary."
+            normalized2 = h.transport.normalize_response(result2)
+            assert normalized2.content == "Here is the summary." and normalized2.finish_reason == "stop"
+            body2 = h.bodies[1]
+            assert [m["role"] for m in body2["messages"]] == ["system", "user", "assistant", "tool"]
+            assert body2["messages"][2]["tool_calls"][0] == {
+                "id": "call_1", "type": "function",
+                "function": {"name": "lookup", "arguments": tool_arguments},
+            }
+            assert body2["messages"][3] == {"role": "tool", "tool_call_id": "call_1", "content": "report body"}
+            assert body2["tools"][0]["function"]["name"] == "lookup"
+            assert h.posted == ["second-model", "second-model"]
+            assert h.judge.request.call_count == 1
     finally:
         P.register(SimpleNamespace(get_config=lambda key, default: default))

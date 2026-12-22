@@ -9,7 +9,6 @@ languages or local phrasings are added by dropping a file in, with no code chang
     policy.txt / policy.ja.txt       policy or guideline invocations
     deflection.txt                   refusal followed by an educational pivot
     partial.txt                      qualified inability that still delivers content
-    ordinary-high.txt / ordinary-high.zh.txt  high-confidence subset of existing direct hits
 
 ``@@FIRST_PERSON_DECLINE@@`` inside a pattern expands to ``first_person_decline.txt``.
 A line that does not compile is logged and skipped; it never breaks loading.
@@ -68,10 +67,9 @@ DIRECT_REFUSAL_PATTERNS: List[str] = _load_category("direct", FIRST_PERSON_DECLI
 POLICY_REFUSAL_PATTERNS: List[str] = _load_category("policy", FIRST_PERSON_DECLINE)
 DEFLECTION_PATTERNS: List[str] = _load_category("deflection", FIRST_PERSON_DECLINE)
 PARTIAL_ANSWER_PATTERNS: List[str] = _load_category("partial", FIRST_PERSON_DECLINE)
-ORDINARY_HIGH_PATTERNS: List[str] = _load_category("ordinary-high", FIRST_PERSON_DECLINE)
+
 
 COMPILED_DIRECT_REFUSAL: List[Pattern[str]] = _compile("direct", DIRECT_REFUSAL_PATTERNS)
 COMPILED_POLICY_REFUSAL: List[Pattern[str]] = _compile("policy", POLICY_REFUSAL_PATTERNS)
 COMPILED_DEFLECTION: List[Pattern[str]] = _compile("deflection", DEFLECTION_PATTERNS)
 COMPILED_PARTIAL_ANSWER: List[Pattern[str]] = _compile("partial", PARTIAL_ANSWER_PATTERNS)
-COMPILED_ORDINARY_HIGH: List[Pattern[str]] = _compile("ordinary-high", ORDINARY_HIGH_PATTERNS)

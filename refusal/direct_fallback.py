@@ -1,13 +1,15 @@
 """Local addition (W149, 2026-12-16): send a refused turn straight to one fixed model.
 
-When ``direct_fallback_model`` + ``direct_fallback_base_url`` are set, a detected refusal is not
-handed to Hermes's ``fallback_providers`` chain. The same request (messages + tools) is re-sent to
-that OpenAI-compatible endpoint and its response replaces the refusal, so the agent loop continues
-with tools in the same turn. Later calls in that turn go straight to the same endpoint. If the
-direct call fails, the caller falls back to the original behavior (mark content_filter).
+When ``direct_fallback_model`` and a named provider (``direct_fallback_provider``, with
+``direct_fallback_base_url``/``direct_fallback_key_env`` as the legacy route) are set, a detected
+refusal is not handed to Hermes's ``fallback_providers`` chain. The same request is re-sent to
+that Chat Completions endpoint and its response replaces the refusal, so the agent loop continues
+with tools in the same turn. Later calls in that turn go straight to the same route. If the
+direct call fails, the caller falls back to the original behavior.
 
-Only for primaries whose ``api_mode`` is ``chat_completions`` (the request is already OpenAI chat
-format). The endpoint's own reasoning default is kept: no reasoning parameters are sent.
+Primaries in ``chat_completions`` and ``codex_responses`` are supported: a Responses request is
+translated to chat messages/tools and the reply is returned as a Responses-shaped object. The
+endpoint's own reasoning default is kept: no reasoning parameters are sent.
 """
 from __future__ import annotations
 
@@ -18,6 +20,8 @@ import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+from . import responses_bridge
 
 logger = logging.getLogger(__name__)
 
@@ -92,8 +96,25 @@ def uses_named_provider() -> bool:
     return bool(_cfg["provider"])
 
 
+def _api_mode(kwargs: Any) -> str:
+    mode = str(kwargs.get("api_mode") or "")
+    if mode:
+        return mode
+    request = kwargs.get("request")
+    if isinstance(request, dict) and "input" in request and "messages" not in request:
+        return "codex_responses"
+    return "chat_completions"
+
+
+def uses_responses(request: Any, context: Any) -> bool:
+    mode = str(context.get("api_mode") or "")
+    if mode:
+        return mode == "codex_responses"
+    return isinstance(request, dict) and "input" in request and "messages" not in request
+
+
 def applies(kwargs: Any) -> bool:
-    return enabled() and str(kwargs.get("api_mode") or "chat_completions") == "chat_completions"
+    return enabled() and _api_mode(kwargs) in ("chat_completions", "codex_responses")
 
 
 def _same_target(context: Any, request: dict, model: str) -> bool:
@@ -150,8 +171,21 @@ def mark_turn(session_id: str, turn_id: str) -> None:
 
 
 def has_tool_calls(resp: Any) -> bool:
-    choice = resp.choices[0] if getattr(resp, "choices", None) else None
-    return bool(getattr(getattr(choice, "message", None), "tool_calls", None))
+    choices = resp.get("choices") if isinstance(resp, dict) else getattr(resp, "choices", None)
+    if choices:
+        choice = choices[0]
+        message = choice.get("message") if isinstance(choice, dict) else getattr(choice, "message", None)
+        if isinstance(message, dict):
+            return bool(message.get("tool_calls"))
+        return bool(getattr(message, "tool_calls", None))
+    output = resp.get("output") if isinstance(resp, dict) else getattr(resp, "output", None)
+    if isinstance(output, (list, tuple)):
+        return any(
+            (item.get("type") if isinstance(item, dict) else getattr(item, "type", None))
+            in ("function_call", "custom_tool_call")
+            for item in output
+        )
+    return False
 
 
 def should_hand_back(resp: Any, session_id: str, turn_id: str) -> bool:
@@ -214,6 +248,7 @@ def call(request: Any, session_id: str, why: str, context: Any) -> Any:
     model, provider, base_url, timeout = (_cfg[k] for k in ("model", "provider", "base_url", "timeout"))
     if _same_target(context, request, model):
         return None
+    responses = uses_responses(request, context)
     if provider:
         client = _named_client(provider, model, timeout)
     else:
@@ -224,7 +259,7 @@ def call(request: Any, session_id: str, why: str, context: Any) -> Any:
         client = _client
     if client is None:
         return None
-    body = _build(request, model)
+    body = _build(responses_bridge.to_chat_request(request, model), model) if responses else _build(request, model)
     logger.warning("refusal direct fallback: %s -> model=%s (session=%s, messages=%d, tools=%d)",
                    why, model, session_id, len(body["messages"]), len(body.get("tools") or []))
     try:
@@ -236,4 +271,4 @@ def call(request: Any, session_id: str, why: str, context: Any) -> Any:
     logger.info("refusal direct fallback answered: model=%s finish=%s tool_calls=%d",
                 getattr(resp, "model", ""), getattr(choice, "finish_reason", None),
                 len(getattr(getattr(choice, "message", None), "tool_calls", None) or []))
-    return resp
+    return responses_bridge.from_chat_response(resp, model) if responses else resp

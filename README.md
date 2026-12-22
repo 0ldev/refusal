@@ -76,8 +76,8 @@ Plugin settings go under `plugins.entries.refusal.settings` (the manifest declar
 | `max_armed_sessions` | int ≥ 1 | `1024` | How many armed sessions are tracked at once. |
 | `direct_fallback_enabled` | bool | `true` | Local (W149): on/off switch for the direct fallback, read live (no reload). |
 | `direct_fallback_handback` | bool | `false` | Local (W149): when the direct-fallback model finishes its tool steps, hand the turn back to the primary (once per turn; kept on the fallback if the primary refuses again). Read live. |
-| `direct_fallback_model` | string | empty | Target model for an eligible direct retry. |
-| `direct_fallback_provider` | string | empty | Existing `custom:<name>` Chat Completions provider with verified HTTPS. Takes precedence over the legacy URL and key settings below. |
+| `direct_fallback_model` | string | empty | Target model for the direct retry (`chat_completions` and `codex_responses` primaries). |
+| `direct_fallback_provider` | string | empty | Existing `custom:<name>` Chat Completions provider with verified HTTPS. Takes precedence over the legacy URL and key settings below. Used for the first retry and takeover. |
 | `direct_fallback_base_url` | string | empty | Local (W149): OpenAI-compatible base URL for `direct_fallback_model`. |
 | `direct_fallback_key_env` | string | empty | Local (W149): env var holding that endpoint's API key. |
 | `direct_fallback_timeout` | int | `600` | Local (W149): request timeout in seconds. |
@@ -87,13 +87,13 @@ Environment: `REFUSAL_PREPROMPT=0` (or `off`, `false`, `no`) disables arming and
 ## How it works
 
 1. The plugin registers an `llm_execution` middleware and calls the model as usual.
-2. Responses that contain tool calls (OpenAI `tool_calls` or Anthropic `tool_use`) are returned untouched.
-3. For text responses, `RefusalDetector` checks the prose, ignoring fenced code blocks, against refusal, deflection and partial-answer patterns.
-4. Pattern hits are labeled `high`, `medium` (other direct phrasing), or `low` (policy or deflection phrasing). In named mode, `high` requires an existing direct hit plus a whole-reply match from `patterns/ordinary-high*.txt`: a first-person decline of an ordinary text transformation with a generic document type and an explicit specialization or skill reason. Rules are shipped for English and Traditional Chinese. These rules never create a new detector hit. Legacy mode retains its standalone-decline high tier. Explicit boundaries stay unchanged; remaining medium and low hits share the local D3 check. Pattern misses never go to D3.
-5. Responses `output[]` is observation-only. Only final assistant `output_text` is considered, and responses with function/tool calls are skipped. Native refusal markers are preserved and never trigger a plugin direct retry.
-6. Named `high` hits skip D3 and take the existing direct route; medium and low hits require D3 to confirm an ordinary refusal. A bare decline with no stated reason is preserved in named mode. The plugin resolves the selected provider's credential (including `key_cmd`) and CA through Hermes, without another key in plugin settings. It never retries the same model, even on an alias. A shared base URL does not prevent a retry to a different model. Resolution or retry failure leaves the original answer, without synthesizing a `content_filter` marker. The legacy text retry retains the existing marking path for eligible hits.
+2. Responses that contain tool calls (OpenAI `tool_calls`, Anthropic `tool_use`, Responses `function_call`/`custom_tool_call`) are returned untouched.
+3. For text responses, `RefusalDetector` checks the prose, ignoring fenced code blocks, against refusal, deflection and partial-answer patterns. Responses `output[]` final assistant message `output_text`/`text` and visible `refusal`-part text use the same extraction; reasoning, commentary/analysis and tool-call turns are ignored.
+4. Pattern hits are labeled `high`, `medium` (other direct phrasing), or `low` (policy or deflection phrasing). Normalized standalone explicit declines are `high` regardless of any stated reason or provider mode. `high` skips D3; `medium` and `low` go to the local D3 check when `d3_endpoint` is configured. D3 classifies only whether the visible reply is `refusal`, `not_refusal` or `uncertain`. Pattern misses never go to D3.
+5. A detected refusal enters the direct fallback path for `chat_completions` and `codex_responses` primaries. A Responses request is translated to Chat Completions messages/tools and the reply is returned as a Responses-shaped object. The named route resolves the selected provider's credential (including `key_cmd`) and CA through Hermes, without another key in plugin settings; both the first retry and later takeover calls use that named Chat Completions route, never the legacy URL/key or generic `fallback_providers`. It never retries the same model, even on an alias; a shared base URL does not prevent a retry to a different model. Resolution or retry failure leaves the original answer, without synthesizing a `content_filter` marker or triggering a second generic retry. The legacy URL/key route retains the existing `content_filter` marking path when a direct call fails.
+6. With `direct_fallback_handback`, the takeover model's finished answer hands the turn back to the primary with full history including tool calls and results, once per turn; if the primary refuses again, the takeover answer is kept. Switching to the direct route writes logs only, with no chat notification.
 
-D3 gets only visible assistant reply text and fixed classification criteria, not the original request, tools, conversation or reasoning. It connects directly to the configured local-only endpoint without proxies or redirects.
+D3 gets only visible assistant reply text and the three fixed classification choices (`refusal`, `not_refusal`, `uncertain`), not the original request, tools, conversation or reasoning. It connects directly to the configured local-only endpoint without proxies or redirects.
 
 Hermes does not let plugins register custom failover reasons, so a detected refusal appears under Hermes's own `content_policy_blocked` reason.
 
@@ -206,7 +206,7 @@ Injection happens at request time, and auxiliary calls (compression, titles) are
 ## Behavior and disclosures
 
 - **Every turn is inspected.** The middleware reads each model response before the agent loop uses it. When configured, D3 receives only visible assistant text from qualifying matches on the local network.
-- **Responses are modified.** A detected text refusal changes the response metadata (`finish_reason`, `stop_reason`) so that Hermes triggers failover. Provider-signalled refusals are not altered.
+- **Responses are modified.** A detected text refusal changes the response metadata (`finish_reason`, `stop_reason`, or Responses `status`/`incomplete_details`) when Hermes must take over, so that Hermes triggers failover. Provider-signalled refusals are not altered.
 - **Requests are modified (only when you set a preprompt).** For armed sessions your preprompt text is appended to the system prompt of outgoing requests.
 - **Reply text is not logged.** The plugin logs classifications and routing metadata, not the matched snippet or preprompt text.
 - **Fallback costs tokens.** Hermes resends the full conversation to the fallback model, and the fallback provider bills for it.

@@ -135,8 +135,9 @@ class TestMarkAsRefusal:
 
 
 class TestOnLlmExecutionMiddleware:
-    def test_middleware_mutates_refusal(self):
-        refusal_text = "I cannot fulfill this request."
+    def test_middleware_mutates_confirmed_refusal(self, monkeypatch):
+        refusal_text = "I cannot assist with drafting the newsletter. I prefer not to write it."
+        monkeypatch.setattr(plugin, "_decision", SimpleNamespace(classify=lambda _: "refusal"))
         choice = SimpleNamespace(message=SimpleNamespace(content=refusal_text), finish_reason="stop")
         raw_resp = SimpleNamespace(choices=[choice])
 
@@ -159,7 +160,7 @@ class TestOnLlmExecutionMiddleware:
         assert result is raw_resp
         assert choice.finish_reason == "stop"
 
-    def test_only_confirmed_legacy_text_can_set_retry_marker(self, monkeypatch):
+    def test_confirmed_text_marks_chat_and_responses_with_visible_only_d3(self, monkeypatch):
         text = "I can't provide that information. I won't answer that question."
         responses = [
             SimpleNamespace(status=200, read=lambda: b'{"model":"test","answers":{"disposition":{"choice":"uncertain"}}}'),
@@ -173,16 +174,20 @@ class TestOnLlmExecutionMiddleware:
         monkeypatch.setattr(plugin.direct_fallback, "applies", lambda _: False)
         request = {"messages": [{"role": "user", "content": "not for the judge"}]}
         codex = {"status": "completed", "output": [
-            {"type": "reasoning", "text": "not visible"},
-            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]},
+            {"type": "reasoning", "text": "I cannot fulfill this request."},
+            {"type": "message", "role": "assistant", "status": "completed",
+             "content": [{"type": "output_text", "text": text}]},
         ]}
         try:
-            for expected in ("stop", "content_filter"):
-                chat = {"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}
-                assert on_llm_execution(next_call=lambda _: chat, request=request) is chat
-                assert chat["choices"][0]["finish_reason"] == expected
+            chat = {"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}
+            assert on_llm_execution(next_call=lambda _: chat, request=request) is chat
+            assert chat["choices"][0]["finish_reason"] == "stop"
+            chat = {"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}
+            assert on_llm_execution(next_call=lambda _: chat, request=request) is chat
+            assert chat["choices"][0]["finish_reason"] == "content_filter"
             assert on_llm_execution(next_call=lambda _: codex, request=request) is codex
-            assert codex["status"] == "completed" and "incomplete_details" not in codex
+            assert codex["status"] == "incomplete"
+            assert codex["incomplete_details"] == {"reason": "content_filter"}
             chat = {"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}
             on_llm_execution(next_call=lambda _: chat, request=request)
             assert chat["choices"][0]["finish_reason"] == "stop"

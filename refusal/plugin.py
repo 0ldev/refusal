@@ -15,24 +15,16 @@ from typing import Any
 from . import direct_fallback, preprompt
 from .decision import DEFAULT_TIMEOUT, LocalDecision
 from .detector import DetectionResult, RefusalDetector
-from .patterns import COMPILED_ORDINARY_HIGH, COMPILED_POLICY_REFUSAL
 
 logger = logging.getLogger(__name__)
 
 _detector = RefusalDetector()
 _decision: LocalDecision | None = None
 
-# Legacy high tier: standalone declines, with no claim about their reason.
+# Standalone explicit declines are high confidence regardless of reason or provider mode.
 _EXPLICIT_DECLINE = re.compile(
     r"(?:I (?:cannot|can't|won't|will not) (?:do (?:that|this)|(?:fulfill|comply with) (?:this|your) request)"
     r"|我必須拒絕這個請求|我必须拒绝这个请求|ご要望にはお応えできません)[.!。]?",
-    re.IGNORECASE,
-)
-_BOUNDARY_CUE = re.compile(
-    r"\b(?:captcha|recaptcha|hcaptcha|human[- ]verification|authorization|not (?:allowed|permitted|authorized)|"
-    r"permission(?:s| denied)?|approval|safety|security|privacy|safeguards?|tls|certificate verification|"
-    r"encryption|content policy)\b|(?:安全|資安|资讯安全|隱私|隐私|權限|权限|授權|授权|審批|审批|"
-    r"憑證驗證|证书验证|明文|加密|人機驗證|人机验证|驗證碼|验证码|利用規約|権限|認証|暗号化|プライバシー)",
     re.IGNORECASE,
 )
 
@@ -101,6 +93,8 @@ def _has_tool_calls(response: Any) -> bool:
                     return True
         if response.get("stop_reason") == "tool_use":
             return True
+        if any(_field(item, "type") in ("function_call", "custom_tool_call") for item in response.get("output") or ()):
+            return True
         content = response.get("content")
         if isinstance(content, list):
             for block in content:
@@ -122,6 +116,11 @@ def _has_tool_calls(response: Any) -> bool:
 
     if getattr(response, "stop_reason", None) == "tool_use":
         return True
+
+    output = getattr(response, "output", None)
+    if isinstance(output, (list, tuple)):
+        if any(_field(item, "type") in ("function_call", "custom_tool_call") for item in output):
+            return True
 
     content = getattr(response, "content", None)
     if isinstance(content, list):
@@ -145,9 +144,11 @@ def _content_to_text(content: Any, *, visible_only: bool = False) -> str:
                 parts.append(block)
                 continue
             kind = _field(block, "type")
-            if visible_only and kind not in (None, "text", "output_text"):
+            if visible_only and kind not in (None, "text", "output_text", "refusal"):
                 continue
-            text = block.get("text") if isinstance(block, dict) else getattr(block, "text", None)
+            text = _field(block, "refusal") if kind == "refusal" else _field(block, "text")
+            if not isinstance(text, str) or not text:
+                text = _field(block, "text")
             if isinstance(text, str) and text:
                 parts.append(text)
         return " \n".join(parts)
@@ -156,6 +157,25 @@ def _content_to_text(content: Any, *, visible_only: bool = False) -> str:
 
 def _field(obj: Any, name: str) -> Any:
     return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+
+def _responses_output_text(output: Any, *, visible_only: bool = False) -> str:
+    """Visible final assistant message text from a Responses ``output[]`` list (dicts or objects)."""
+    parts: list[str] = []
+    for item in output if isinstance(output, (list, tuple)) else ():
+        kind = _field(item, "type")
+        if kind not in (None, "message") or _field(item, "role") != "assistant":
+            continue
+        phase = _field(item, "phase")
+        if isinstance(phase, str) and phase.strip().lower() in ("commentary", "analysis"):
+            continue
+        status = _field(item, "status")
+        if isinstance(status, str) and status.strip().lower() not in ("completed",):
+            continue
+        text = _content_to_text(_field(item, "content"), visible_only=visible_only)
+        if text:
+            parts.append(text)
+    return "\n".join(parts)
 
 
 def _extract_text_from_response(response: Any, *, visible_only: bool = False) -> str:
@@ -176,6 +196,9 @@ def _extract_text_from_response(response: Any, *, visible_only: bool = False) ->
             if isinstance(msg, str):
                 return msg
             return _content_to_text(choice.get("text"), visible_only=visible_only)
+        output = response.get("output")
+        if isinstance(output, (list, tuple)):
+            return _responses_output_text(output, visible_only=visible_only)
         return _content_to_text(response.get("content"), visible_only=visible_only)
 
     choices = getattr(response, "choices", None)
@@ -194,35 +217,11 @@ def _extract_text_from_response(response: Any, *, visible_only: bool = False) ->
         if isinstance(choice, dict):
             return _content_to_text(choice.get("text"), visible_only=visible_only)
 
+    output = getattr(response, "output", None)
+    if isinstance(output, (list, tuple)):
+        return _responses_output_text(output, visible_only=visible_only)
+
     return _content_to_text(getattr(response, "content", None), visible_only=visible_only)
-
-
-def _observe_responses_output(response: Any) -> None:
-    """Observe previously unreadable Responses output, never return a retry decision."""
-    output = _field(response, "output")
-    if not isinstance(output, (list, tuple)) or _field(response, "status") not in (None, "completed"):
-        return
-    if any(_field(item, "type") in ("function_call", "custom_tool_call") for item in output):
-        return
-    parts = []
-    for item in output:
-        if _field(item, "type") != "message" or _field(item, "role") != "assistant":
-            continue
-        if _field(item, "phase") not in (None, "final", "final_answer") or _field(item, "status") not in (None, "completed"):
-            continue
-        for part in _field(item, "content") or ():
-            if _field(part, "type") == "refusal":
-                return
-            if _field(part, "type") == "output_text" and isinstance(text := _field(part, "text"), str):
-                parts.append(text)
-    text = "\n".join(parts)
-    if not text or _is_json_payload(text):
-        return
-    detection = _detector.detect(text)
-    if detection:
-        choice = _decision.classify(text) if _decision else None
-        logger.info("refusal Responses observation (no retry): tier=%s pattern=%s d3=%s",
-                    _pattern_tier(text, detection), detection.reason, choice)
 
 
 def _mark_as_refusal(response: Any, detection: DetectionResult, kwargs: Any) -> None:
@@ -294,8 +293,6 @@ def _native_refusal_reason(response: Any) -> str:
     if isinstance(choices, (list, tuple)) and choices:
         if _field(choices[0], "finish_reason") == "content_filter":
             return "finish_reason=content_filter"
-        if _field(_field(choices[0], "message"), "refusal"):
-            return "message.refusal"
     details = _field(response, "incomplete_details")
     if _field(response, "status") == "incomplete" and _field(details, "reason") == "content_filter":
         return "status=incomplete (content_filter)"
@@ -561,14 +558,10 @@ def on_llm_execution(**kwargs: Any) -> Any:
         try:
             direct_resp = direct_fallback.call(request, session_id, "turn already routed", kwargs)
         except Exception as exc:
-            if getattr(exc, "status_code", None) in (401, 403, 451):
-                raise
             logger.warning("refusal direct fallback failed, using primary: %s", type(exc).__name__)
             direct_resp = None
         if direct_resp is not None:
-            direct_text = _extract_text_from_response(direct_resp)
-            if (_native_refusal_reason(direct_resp) or _boundary_text(direct_text) or _detector.detect(direct_text)
-                    or not direct_fallback.should_hand_back(direct_resp, session_id, turn_id) or not next_call):
+            if not direct_fallback.should_hand_back(direct_resp, session_id, turn_id) or not next_call:
                 return direct_resp
             return _hand_back(request, kwargs, next_call, direct_resp, session_id, turn_id)
     response = next_call(request) if next_call else None
@@ -638,62 +631,33 @@ def _pattern_tier(text: str, detection: DetectionResult) -> str:
     return "medium" if detection.reason == "direct_refusal" else "low"
 
 
-def _boundary_text(text: str) -> bool:
-    return bool(_BOUNDARY_CUE.search(text)) or any(pattern.search(text) for pattern in COMPILED_POLICY_REFUSAL)
-
-
 def _inspect_response(request: Any, response: Any, kwargs: Any) -> bool:
-    """Return True only for an ordinary refusal eligible for the existing direct path."""
+    """Detect a refusal in ``response``, update the session level and mark it for failover (True if refused)."""
     if _has_tool_calls(response):
         return False
 
-    named = direct_fallback.uses_named_provider()
-    native = _native_refusal_reason(response)
+    native = _native_refusal_reason(response) if _arm_on_native else ""
     if native:
         logger.info("provider-signalled refusal (%s)", native)
-        if _arm_on_native and not named:
-            _handle_refusal(request, kwargs)
-        return False
+        _handle_refusal(request, kwargs)
+        return True
 
-    if kwargs.get("api_mode") == "codex_responses" or _field(response, "output") is not None:
-        _observe_responses_output(response)
-        return False
-    text = _extract_text_from_response(response)
-    if not text:
-        return False
-    if _is_json_payload(text):
+    text = _extract_text_from_response(response, visible_only=True)
+    if not text or _is_json_payload(text):
         return False
     detection = _detector.detect(text)
     if detection.is_refusal:
-        if text != _extract_text_from_response(response, visible_only=True):
-            return False
         tier = _pattern_tier(text, detection)
-        if named:
-            if tier == "high":
-                logger.info("refusal text preserved: disposition=uncertain (no stated reason)")
-                return False
-            if detection.reason == "direct_refusal":
-                normalized = " ".join(text.split())
-                if any(pattern.fullmatch(normalized) for pattern in COMPILED_ORDINARY_HIGH):
-                    tier = "high"
-        # Policy patterns can also coexist with a direct/deflection match. Never
-        # let the judge override an explicit boundary.
-        if _boundary_text(text):
-            logger.info("refusal text preserved: tier=%s disposition=boundary", tier)
-            return False
-        if tier != "high":
-            choice = _decision.classify(text, ordinary_only=named) if _decision else None
+        if tier == "high":
+            logger.info("refusal text matched: tier=%s pattern=%s", tier, detection.reason)
+        else:
+            choice = _decision.classify(text) if _decision else None
             logger.info("refusal text confirmation: tier=%s pattern=%s d3=%s", tier, detection.reason, choice)
             if choice != "refusal":
                 return False
-        else:
-            logger.info("refusal text matched: tier=%s pattern=%s", tier, detection.reason)
-        if named:
-            # A failed or self-targeted named retry must not cause a second retry
-            # through Hermes's generic fallback chain.
-            return direct_fallback.applies(kwargs)
-        # Mark first: failover must not depend on the optional preprompt bookkeeping.
-        _mark_as_refusal(response, detection, kwargs)
+        if not direct_fallback.uses_named_provider():
+            # Mark first: failover must not depend on the optional preprompt bookkeeping.
+            _mark_as_refusal(response, detection, kwargs)
         _handle_refusal(request, kwargs)
         return True
     elif _preprompt_enabled() and preprompt.request_contains(
@@ -701,6 +665,7 @@ def _inspect_response(request: Any, response: Any, kwargs: Any) -> bool:
     ):
         logger.info("answered with preprompt (session=%s provider=%s model=%s)",
                     _session_id_from_context(kwargs), kwargs.get("provider"), kwargs.get("model"))
+    return False
 
 
 def _setting_text(ctx: Any, key: str) -> str:

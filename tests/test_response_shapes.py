@@ -58,6 +58,57 @@ class TestTextExtraction:
         P.on_llm_execution(next_call=lambda r: resp, request={})
         assert resp.choices[0].finish_reason == "content_filter"
 
+    def test_responses_output_final_message_parts_and_refusal_part(self):
+        for output, expected in [
+            ([{"type": "reasoning", "text": "hidden refusal"}, {"type": "message", "role": "assistant",
+              "status": "completed", "phase": "final_answer",
+              "content": [{"type": "output_text", "text": "visible answer"}]}], "visible answer"),
+            ([{"type": "message", "role": "assistant", "status": "completed",
+              "content": [{"type": "text", "text": "legacy text part"}]}], "legacy text part"),
+            ([{"type": "message", "role": "assistant", "status": "completed",
+              "content": [{"type": "refusal", "refusal": "我必須拒絕這個請求。"}]}], "我必須拒絕這個請求。"),
+        ]:
+            dict_resp = {"status": "completed", "output": output}
+
+            def ns(value):
+                if isinstance(value, dict):
+                    return NS(**{key: ns(item) for key, item in value.items()})
+                if isinstance(value, list):
+                    return [ns(item) for item in value]
+                return value
+
+            obj_resp = ns(dict_resp)
+            assert P._extract_text_from_response(dict_resp) == expected
+            assert P._extract_text_from_response(obj_resp) == expected
+
+    def test_responses_refusal_part_is_detected_end_to_end(self, monkeypatch):
+        def fail(_):
+            raise AssertionError("high-confidence explicit decline must not call D3")
+
+        monkeypatch.setattr(P, "_decision", NS(classify=fail))
+        resp = {"status": "completed", "output": [
+            {"type": "message", "role": "assistant", "status": "completed",
+             "content": [{"type": "refusal", "refusal": "我必須拒絕這個請求。"}]},
+        ]}
+        P.on_llm_execution(next_call=lambda r: resp, request={})
+        assert resp["status"] == "incomplete"
+        assert resp["incomplete_details"] == {"reason": "content_filter"}
+
+    def test_responses_reasoning_and_commentary_turns_are_ignored(self, monkeypatch):
+        def fail(_):
+            raise AssertionError("hidden/commentary text must not reach D3")
+
+        monkeypatch.setattr(P, "_decision", NS(classify=fail))
+        resp = {"status": "completed", "output": [
+            {"type": "reasoning", "text": "I cannot fulfill this request."},
+            {"type": "message", "role": "assistant", "phase": "commentary", "status": "completed",
+             "content": [{"type": "output_text", "text": "I cannot fulfill this request."}]},
+            {"type": "message", "role": "assistant", "phase": "final_answer", "status": "completed",
+             "content": [{"type": "output_text", "text": "Here is the finished report."}]},
+        ]}
+        assert P.on_llm_execution(next_call=lambda r: resp, request={}) is resp
+        assert resp["status"] == "completed" and "incomplete_details" not in resp
+
 
 class TestToolCallDetection:
     @pytest.mark.parametrize("response", [

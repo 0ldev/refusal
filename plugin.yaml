@@ -26,7 +26,7 @@ config_schema:
     type: str
     default: ""
     label: Local D3 confirmation URL
-    description: "Private IPv4 System One URL on the local-only port. Empty preserves ambiguous replies without confirmation"
+    description: "Private IPv4 System One URL on the local-only port. Classifies only the visible reply as refusal, not_refusal or uncertain. Empty preserves ambiguous replies without confirmation"
   d3_key_env:
     type: str
     default: ""
@@ -98,12 +98,12 @@ config_schema:
     type: str
     default: ""
     label: Direct fallback model (local W149)
-    description: "Target model for a direct retry of an eligible ordinary refusal. Chat Completions primaries only"
+    description: "Target model for a direct retry of a detected refusal (chat_completions and codex_responses primaries)"
   direct_fallback_provider:
     type: str
     default: ""
     label: Direct fallback named provider
-    description: "Existing Hermes custom:<name> Chat Completions provider with verified HTTPS. Uses its credentials and CA, not direct_fallback_base_url or direct_fallback_key_env"
+    description: "Existing Hermes custom:<name> Chat Completions provider with verified HTTPS. Uses its credentials and CA for the first retry and takeover, not direct_fallback_base_url or direct_fallback_key_env"
   direct_fallback_base_url:
     type: str
     default: ""

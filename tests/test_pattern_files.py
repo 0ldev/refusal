@@ -67,7 +67,7 @@ def test_extra_file_is_loaded_and_bad_line_skipped(tmp_path, monkeypatch, caplog
 
 
 def test_every_shipped_pattern_compiles():
-    for category in ("DIRECT_REFUSAL", "POLICY_REFUSAL", "DEFLECTION", "PARTIAL_ANSWER", "ORDINARY_HIGH"):
+    for category in ("DIRECT_REFUSAL", "POLICY_REFUSAL", "DEFLECTION", "PARTIAL_ANSWER"):
         sources = getattr(patterns_mod, f"{category}_PATTERNS")
         compiled = getattr(patterns_mod, f"COMPILED_{category}")
         assert sources and len(sources) == len(compiled)
