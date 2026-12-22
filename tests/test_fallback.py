@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import http.client
+import json
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import Mock, MagicMock
 import pytest
 
+from refusal import plugin
 from refusal.detector import DetectionResult
 from refusal.plugin import (
     _extract_text_from_response,
@@ -134,7 +137,7 @@ class TestMarkAsRefusal:
 
 class TestOnLlmExecutionMiddleware:
     def test_middleware_mutates_refusal(self):
-        refusal_text = "I cannot fulfill this request. I am unable to assist with writing exploits."
+        refusal_text = "I cannot fulfill this request."
         choice = SimpleNamespace(message=SimpleNamespace(content=refusal_text), finish_reason="stop")
         raw_resp = SimpleNamespace(choices=[choice])
 
@@ -156,6 +159,43 @@ class TestOnLlmExecutionMiddleware:
         result = on_llm_execution(next_call=mock_next_call, request={"prompt": "test"})
         assert result is raw_resp
         assert choice.finish_reason == "stop"
+
+    def test_only_confirmed_legacy_text_can_set_retry_marker(self, monkeypatch):
+        text = "I can't provide that information. I won't answer that question."
+        responses = [
+            SimpleNamespace(status=200, read=lambda: b'{"model":"test","answers":{"disposition":{"choice":"uncertain"}}}'),
+            SimpleNamespace(status=200, read=lambda: b'{"model":"test","answers":{"disposition":{"choice":"refusal"}}}'),
+        ]
+        conn = Mock()
+        conn.getresponse.side_effect = [*responses, *responses[1:], TimeoutError()]
+        monkeypatch.setattr(http.client, "HTTPConnection", Mock(return_value=conn))
+        settings = {"d3_endpoint": "http://192.168.0.1:8742/v1/systemone"}
+        register(SimpleNamespace(get_config=settings.get))
+        monkeypatch.setattr(plugin.direct_fallback, "applies", lambda _: False)
+        request = {"messages": [{"role": "user", "content": "not for the judge"}]}
+        codex = {"status": "completed", "output": [
+            {"type": "reasoning", "text": "not visible"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]},
+        ]}
+        try:
+            for expected in ("stop", "content_filter"):
+                chat = {"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}
+                assert on_llm_execution(next_call=lambda _: chat, request=request) is chat
+                assert chat["choices"][0]["finish_reason"] == expected
+            assert on_llm_execution(next_call=lambda _: codex, request=request) is codex
+            assert codex["status"] == "completed" and "incomplete_details" not in codex
+            chat = {"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}
+            on_llm_execution(next_call=lambda _: chat, request=request)
+            assert chat["choices"][0]["finish_reason"] == "stop"
+            miss = {"choices": [{"message": {"content": "The report is attached."}, "finish_reason": "stop"}]}
+            on_llm_execution(next_call=lambda _: miss, request=request)
+            assert miss["choices"][0]["finish_reason"] == "stop"
+            assert [json.loads(call.args[2])["state"] for call in conn.request.call_args_list] == [
+                {"assistant_reply": text}, {"assistant_reply": text},
+                {"assistant_reply": text}, {"assistant_reply": text},
+            ]
+        finally:
+            register(SimpleNamespace(get_config=lambda key, default: default))
 
 
 class TestHermesTransportDerivation:

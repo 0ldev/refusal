@@ -22,6 +22,21 @@ provides_hooks:
   - on_session_delete
   - post_compaction
 config_schema:
+  d3_endpoint:
+    type: str
+    default: ""
+    label: Local D3 confirmation URL
+    description: "Private IPv4 System One URL on the local-only port. Empty preserves ambiguous replies without confirmation"
+  d3_key_env:
+    type: str
+    default: ""
+    label: D3 API key environment variable
+    description: "Optional name of the variable holding the local endpoint's Bearer key"
+  d3_timeout:
+    type: int
+    default: 30
+    label: D3 request timeout in seconds
+    description: "On timeout, keep the original assistant reply"
   preprompt:
     type: str
     default: ""

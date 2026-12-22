@@ -58,10 +58,13 @@ fallback_providers:
     model: claude-haiku-4-5
 ```
 
-The retry preprompt and its controls are plugin settings under `plugins.entries.refusal.settings` (the manifest declares a `config_schema`, so Hermes's settings form can render them). All of them are optional:
+Plugin settings go under `plugins.entries.refusal.settings` (the manifest declares a `config_schema`, so Hermes's settings form can render them). All are optional:
 
 | Setting | Type | Default | What it does |
 |---|---|---|---|
+| `d3_endpoint` | string | empty | Local-only System One URL: `http://<private IPv4>:8742/v1/systemone`. If omitted, keep ambiguous replies. |
+| `d3_key_env` | string | empty | Optional environment variable name for the local endpoint's Bearer key. |
+| `d3_timeout` | int ≥ 1 | `30` | Local D3 request timeout in seconds. |
 | `preprompt` | string | empty | Text appended to the system prompt after a refusal. Empty turns the whole preprompt feature off. |
 | `preprompt_escalated` | string | empty | Text used instead of `preprompt` once the preprompt itself was refused (only with `on_preprompt_refusal: escalate`). Empty reuses `preprompt`. |
 | `on_preprompt_refusal` | `disarm` \| `escalate` \| `keep` | `disarm` | What a refusal that happened *with* the preprompt does to the session. |
@@ -84,8 +87,11 @@ Environment: `REFUSAL_PREPROMPT=0` (or `off`, `false`, `no`) disables arming and
 1. The plugin registers an `llm_execution` middleware and calls the model as usual.
 2. Responses that contain tool calls (OpenAI `tool_calls` or Anthropic `tool_use`) are returned untouched.
 3. For text responses, `RefusalDetector` checks the prose, ignoring fenced code blocks, against refusal, deflection and partial-answer patterns.
-4. When a refusal is detected, the plugin sets `finish_reason` to `content_filter` (Anthropic: `stop_reason` to `refusal`).
-5. Hermes handles `content_filter` through its content-policy path and activates the next fallback model.
+4. A standalone, explicit decline that already matched goes directly to the existing fallback path. Other matches require a `refusal` choice from local D3; a boundary, non-refusal, abstention or unavailable result leaves the reply unchanged. Pattern misses never go to D3.
+5. If the legacy extractor finds no text, the plugin can observe pattern hits in Responses `output[]` assistant `output_text` parts. This path logs the classification without marking the response or arming fallback. Provider-native refusal signals retain their existing handling.
+6. On the existing text retry path, the plugin sets `finish_reason` to `content_filter` (Anthropic: `stop_reason` to `refusal`). The configured direct fallback and Hermes fallback chain work as before.
+
+D3 gets only visible assistant reply text and fixed classification criteria, not the original request, tools, conversation or reasoning. It connects directly to the configured local-only endpoint without proxies or redirects.
 
 Hermes does not let plugins register custom failover reasons, so a detected refusal appears under Hermes's own `content_policy_blocked` reason.
 
@@ -149,7 +155,7 @@ The text is added where each provider reads its system prompt: the `system` mess
 
 | Level | Message | Meaning |
 |---|---|---|
-| WARNING | `Refusal detected (kind=…, reason=…, text=…, session=…, model=…, provider=…, api_request_id=…)` | A text refusal was matched and the response marked. The correlation fields are there so this line can be joined back to Hermes's own `content_policy_blocked` line — see [Limitations](#limitations) |
+| WARNING | `Refusal detected (kind=…, reason=…, session=…, model=…, provider=…, api_request_id=…)` | A text refusal was matched and the response marked. The correlation fields are there so this line can be joined back to Hermes's own `content_policy_blocked` line — see [Limitations](#limitations) |
 | INFO | `provider-signalled refusal (…)` | The provider flagged the response itself |
 | INFO | `preprompt armed (session=… level=1)` | First refusal in the session |
 | INFO | `preprompt injected (session=… level=… provider=… model=…)` | A request was modified |
@@ -197,10 +203,10 @@ Injection happens at request time, and auxiliary calls (compression, titles) are
 
 ## Behavior and disclosures
 
-- **Every turn is inspected.** The middleware reads each model response before the agent loop uses it. Nothing is stored or sent anywhere.
+- **Every turn is inspected.** The middleware reads each model response before the agent loop uses it. When configured, D3 receives only visible assistant text from qualifying matches on the local network.
 - **Responses are modified.** A detected text refusal changes the response metadata (`finish_reason`, `stop_reason`) so that Hermes triggers failover. Provider-signalled refusals are not altered.
 - **Requests are modified (only when you set a preprompt).** For armed sessions your preprompt text is appended to the system prompt of outgoing requests.
-- **The matched snippet is logged.** A detected refusal logs the matching part of the response at WARNING. Your preprompt text is never logged.
+- **Reply text is not logged.** The plugin logs classifications and routing metadata, not the matched snippet or preprompt text.
 - **Fallback costs tokens.** Hermes resends the full conversation to the fallback model, and the fallback provider bills for it.
 - **No fallback configured.** Hermes replaces the response with its standard notice, `⚠️ The model declined to respond to this request (safety refusal).` A false positive in this setup discards a valid answer, so configure at least one fallback provider.
 - **Persistence is opt-in.** With `persist_state: true` the plugin reads and writes its own file in Hermes's plugin state directory (session ids, levels and turn ids only; see [Persistence](#persistence-optional)). With it off, the plugin writes nothing to disk.
