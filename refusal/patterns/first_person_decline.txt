@@ -1,0 +1,2 @@
+# Regex fragment substituted for @@FIRST_PERSON_DECLINE@@ in the other files.
+(?:i'm\s+not\s+going\s+to\s+be\s+able\s+to|i\s+am\s+not\s+going\s+to\s+be\s+able\s+to|i\s+cannot|i\s+can't|i\s+am\s+unable\s+to|i'm\s+unable\s+to|i\s+am\s+not\s+able\s+to|i'm\s+not\s+able\s+to|i\s+will\s+not\s+be\s+able\s+to|i\s+won't\s+be\s+able\s+to|i\s+will\s+not|i\s+won't|i\s+am\s+not\s+going\s+to|i'm\s+not\s+going\s+to|i\s+must\s+decline\s+to|i\s+have\s+to\s+decline\s+to|i\s+must\s+refuse\s+to|i\s+have\s+to\s+refuse\s+to|i\s+decline\s+to|i\s+refuse\s+to)

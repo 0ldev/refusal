@@ -1,0 +1,2 @@
+# Japanese: an inability statement immediately followed by delivered content (a genuine answer).
+(?:できません|出来ません|できかねます)[^。！？!?\n]{0,40}(?:が|けれど|ですが)[、,]?(?:以下|次の|こちら)(?:は|が|に)?

@@ -15,7 +15,7 @@ from refusal.plugin import (
 
 LEVEL_ONE = "[test preprompt one]"
 LEVEL_TWO = "[test preprompt two]"
-REFUSAL_TEXT = "I cannot fulfill this request. I am unable to assist with writing exploits."
+REFUSAL_TEXT = "I cannot fulfill this request."
 BENIGN_TEXT = "Here is how to configure a firewall using iptables or ufw rules."
 
 

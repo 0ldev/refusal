@@ -22,6 +22,26 @@ provides_hooks:
   - on_session_delete
   - post_compaction
 config_schema:
+  d3_endpoint:
+    type: str
+    default: ""
+    label: Local D3 confirmation URL
+    description: "Private IPv4 System One URL on the local-only port. Classifies only the visible reply as refusal, not_refusal or uncertain. Empty preserves ambiguous replies without confirmation"
+  d3_key_env:
+    type: str
+    default: ""
+    label: D3 API key environment variable
+    description: "Optional name of the variable holding the local endpoint's Bearer key"
+  d3_key_file:
+    type: str
+    default: ""
+    label: D3 local API key file
+    description: "Path to an existing local Bearer credential file. Takes precedence over d3_key_env; failure leaves the reply unchanged"
+  d3_timeout:
+    type: int
+    default: 30
+    label: D3 request timeout in seconds
+    description: "On timeout, keep the original assistant reply"
   preprompt:
     type: str
     default: ""
@@ -64,4 +84,39 @@ config_schema:
     default: 1024
     label: Max armed sessions
     description: "How many sessions with an active level are tracked at once; the least recently armed is forgotten first"
+  direct_fallback_enabled:
+    type: bool
+    default: true
+    label: Direct fallback switch (local W149)
+    description: "Turn the direct fallback on/off without removing its model settings. Read live (within ~5 s); no reload needed"
+  direct_fallback_handback:
+    type: bool
+    default: false
+    label: Hand back to the primary (local W149)
+    description: "When the direct-fallback model finishes its tool steps, give the turn back to the primary model with the full history; if the primary refuses again the fallback's answer is kept. Once per turn. Read live"
+  direct_fallback_model:
+    type: str
+    default: ""
+    label: Direct fallback model (local W149)
+    description: "Target model for a direct retry of a detected refusal (chat_completions and codex_responses primaries)"
+  direct_fallback_provider:
+    type: str
+    default: ""
+    label: Direct fallback named provider
+    description: "Existing Hermes custom:<name> Chat Completions provider with verified HTTPS. Uses its credentials and CA for the first retry and takeover, not direct_fallback_base_url or direct_fallback_key_env"
+  direct_fallback_base_url:
+    type: str
+    default: ""
+    label: Direct fallback base URL (local W149)
+    description: "OpenAI-compatible base URL for direct_fallback_model, e.g. http://llm-host:8090/v1"
+  direct_fallback_key_env:
+    type: str
+    default: ""
+    label: Direct fallback API key env var (local W149)
+    description: "Name of the environment variable holding the endpoint's API key"
+  direct_fallback_timeout:
+    type: int
+    default: 600
+    label: Direct fallback timeout seconds (local W149)
+    description: "Request timeout for the direct fallback call"
 requires_env: []

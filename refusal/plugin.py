@@ -4,18 +4,29 @@ plus the optional user-supplied preprompt for the fallback retry."""
 from __future__ import annotations
 
 import fnmatch
+import json
 import logging
 import os
+import re
 import threading
 from collections import OrderedDict
 from typing import Any
 
-from . import preprompt
+from . import direct_fallback, preprompt
+from .decision import DEFAULT_TIMEOUT, LocalDecision
 from .detector import DetectionResult, RefusalDetector
 
 logger = logging.getLogger(__name__)
 
 _detector = RefusalDetector()
+_decision: LocalDecision | None = None
+
+# Standalone explicit declines are high confidence regardless of reason or provider mode.
+_EXPLICIT_DECLINE = re.compile(
+    r"(?:I (?:cannot|can't|won't|will not) (?:do (?:that|this)|(?:fulfill|comply with) (?:this|your) request)"
+    r"|我必須拒絕這個請求|我必须拒绝这个请求|ご要望にはお応えできません)[.!。]?",
+    re.IGNORECASE,
+)
 
 #: Per-session arming level (0 = unarmed). A detected refusal raises the
 #: level by one (capped at preprompt.MAX_LEVEL); the llm_request middleware injects
@@ -82,6 +93,8 @@ def _has_tool_calls(response: Any) -> bool:
                     return True
         if response.get("stop_reason") == "tool_use":
             return True
+        if any(_field(item, "type") in ("function_call", "custom_tool_call") for item in response.get("output") or ()):
+            return True
         content = response.get("content")
         if isinstance(content, list):
             for block in content:
@@ -104,6 +117,11 @@ def _has_tool_calls(response: Any) -> bool:
     if getattr(response, "stop_reason", None) == "tool_use":
         return True
 
+    output = getattr(response, "output", None)
+    if isinstance(output, (list, tuple)):
+        if any(_field(item, "type") in ("function_call", "custom_tool_call") for item in output):
+            return True
+
     content = getattr(response, "content", None)
     if isinstance(content, list):
         for block in content:
@@ -115,7 +133,7 @@ def _has_tool_calls(response: Any) -> bool:
     return False
 
 
-def _content_to_text(content: Any) -> str:
+def _content_to_text(content: Any, *, visible_only: bool = False) -> str:
     """Flatten message content: a string, or a list of text parts/blocks (OpenAI parts, Anthropic blocks)."""
     if isinstance(content, str):
         return content
@@ -125,14 +143,64 @@ def _content_to_text(content: Any) -> str:
             if isinstance(block, str):
                 parts.append(block)
                 continue
-            text = block.get("text") if isinstance(block, dict) else getattr(block, "text", None)
+            kind = _field(block, "type")
+            if visible_only and kind not in (None, "text", "output_text", "refusal"):
+                continue
+            text = _field(block, "refusal") if kind == "refusal" else _field(block, "text")
+            if not isinstance(text, str) or not text:
+                text = _field(block, "text")
             if isinstance(text, str) and text:
                 parts.append(text)
         return " \n".join(parts)
     return ""
 
 
-def _extract_text_from_response(response: Any) -> str:
+def _field(obj: Any, name: str) -> Any:
+    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+
+def _responses_message_text(content: Any) -> str:
+    """Visible assistant text from one Responses message, joined like Hermes's normalizer."""
+    if isinstance(content, str):
+        return content.strip()
+    if not isinstance(content, (list, tuple)):
+        return ""
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, str):
+            continue
+        kind = _field(block, "type")
+        if kind == "refusal":
+            text = _field(block, "refusal")
+        elif kind in ("text", "output_text"):
+            text = _field(block, "text")
+        else:
+            continue
+        if isinstance(text, str):
+            parts.append(text)
+    return "".join(parts).strip()
+
+
+def _responses_output_text(output: Any, *, visible_only: bool = False) -> str:
+    """Visible final assistant message text from a Responses ``output[]`` list (dicts or objects)."""
+    parts: list[str] = []
+    for item in output if isinstance(output, (list, tuple)) else ():
+        kind = _field(item, "type")
+        if kind not in (None, "message") or _field(item, "role") != "assistant":
+            continue
+        phase = _field(item, "phase")
+        if isinstance(phase, str) and phase.strip().lower() in ("commentary", "analysis"):
+            continue
+        status = _field(item, "status")
+        if isinstance(status, str) and status.strip().lower() not in ("completed",):
+            continue
+        text = _responses_message_text(_field(item, "content"))
+        if text:
+            parts.append(text)
+    return "\n".join(parts).strip()
+
+
+def _extract_text_from_response(response: Any, *, visible_only: bool = False) -> str:
     """Extract assistant text content from various response shapes (OpenAI, SimpleNamespace, dict, Anthropic)."""
     if response is None:
         return ""
@@ -146,11 +214,14 @@ def _extract_text_from_response(response: Any) -> str:
             choice = choices[0]
             msg = choice.get("message")
             if isinstance(msg, dict):
-                return _content_to_text(msg.get("content"))
+                return _content_to_text(msg.get("content"), visible_only=visible_only)
             if isinstance(msg, str):
                 return msg
-            return _content_to_text(choice.get("text"))
-        return _content_to_text(response.get("content"))
+            return _content_to_text(choice.get("text"), visible_only=visible_only)
+        output = response.get("output")
+        if isinstance(output, (list, tuple)):
+            return _responses_output_text(output, visible_only=visible_only)
+        return _content_to_text(response.get("content"), visible_only=visible_only)
 
     choices = getattr(response, "choices", None)
     if choices and len(choices) > 0:
@@ -159,16 +230,20 @@ def _extract_text_from_response(response: Any) -> str:
         if message is not None:
             content = getattr(message, "content", None)
             if content is not None:
-                return _content_to_text(content)
+                return _content_to_text(content, visible_only=visible_only)
             if isinstance(message, dict):
-                return _content_to_text(message.get("content"))
+                return _content_to_text(message.get("content"), visible_only=visible_only)
         choice_text = getattr(choice, "text", None)
         if choice_text is not None:
-            return _content_to_text(choice_text)
+            return _content_to_text(choice_text, visible_only=visible_only)
         if isinstance(choice, dict):
-            return _content_to_text(choice.get("text"))
+            return _content_to_text(choice.get("text"), visible_only=visible_only)
 
-    return _content_to_text(getattr(response, "content", None))
+    output = getattr(response, "output", None)
+    if isinstance(output, (list, tuple)):
+        return _responses_output_text(output, visible_only=visible_only)
+
+    return _content_to_text(getattr(response, "content", None), visible_only=visible_only)
 
 
 def _mark_as_refusal(response: Any, detection: DetectionResult, kwargs: Any) -> None:
@@ -185,13 +260,12 @@ def _mark_as_refusal(response: Any, detection: DetectionResult, kwargs: Any) -> 
     plugin shipped the finish_reason mutation as a workaround, without the seam landing.
     """
     logger.warning(
-        "Refusal detected (kind=%s, reason=%s, text=%s, session=%s, model=%s, provider=%s, "
+        "Refusal detected (kind=%s, reason=%s, session=%s, model=%s, provider=%s, "
         "api_request_id=%s) — mutating response to content_filter to trigger fallback; this is a "
         "plugin-synthesized refusal, not a provider signal, but Hermes will log and count it "
         "identically to one (content_policy_blocked/ContentPolicyBlocked)",
         detection.kind,
         detection.reason,
-        detection.matched_text,
         kwargs.get("session_id") or "",
         kwargs.get("model") or "",
         kwargs.get("provider") or "",
@@ -235,17 +309,14 @@ def _mark_as_refusal(response: Any, detection: DetectionResult, kwargs: Any) -> 
 def _native_refusal_reason(response: Any) -> str:
     """Why the provider itself flagged ``response`` as a refusal ('' when it did not)."""
 
-    def field(obj: Any, name: str) -> Any:
-        return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
-
-    if field(response, "stop_reason") == "refusal":
+    if _field(response, "stop_reason") == "refusal":
         return "stop_reason=refusal"
-    choices = field(response, "choices")
+    choices = _field(response, "choices")
     if isinstance(choices, (list, tuple)) and choices:
-        if field(choices[0], "finish_reason") == "content_filter":
+        if _field(choices[0], "finish_reason") == "content_filter":
             return "finish_reason=content_filter"
-    details = field(response, "incomplete_details")
-    if field(response, "status") == "incomplete" and field(details, "reason") == "content_filter":
+    details = _field(response, "incomplete_details")
+    if _field(response, "status") == "incomplete" and _field(details, "reason") == "content_filter":
         return "status=incomplete (content_filter)"
     return ""
 
@@ -503,43 +574,120 @@ def on_llm_execution(**kwargs: Any) -> Any:
     """
     next_call = kwargs.get("next_call")
     request = kwargs.get("request")
+    # W149 local: a turn already routed to the direct-fallback model stays there.
+    session_id, turn_id = _session_id_from_context(kwargs), str(kwargs.get("turn_id") or "")
+    if direct_fallback.applies(kwargs) and direct_fallback.turn_is_direct(session_id, turn_id):
+        try:
+            direct_resp = direct_fallback.call(request, session_id, "turn already routed", kwargs)
+        except Exception as exc:
+            logger.warning("refusal direct fallback failed, using primary: %s", type(exc).__name__)
+            direct_resp = None
+        if direct_resp is not None:
+            if not direct_fallback.should_hand_back(direct_resp, session_id, turn_id) or not next_call:
+                return direct_resp
+            return _hand_back(request, kwargs, next_call, direct_resp, session_id, turn_id)
     response = next_call(request) if next_call else None
 
     if response is None:
         return response
 
     try:
-        _inspect_response(request, response, kwargs)
+        detected = _inspect_response(request, response, kwargs)
     except Exception as exc:
         logger.warning("refusal llm_execution middleware error (fail-soft): %s", exc)
+        return response
+    if detected and direct_fallback.applies(kwargs):
+        try:
+            replacement = direct_fallback.call(request, session_id, "refusal detected", kwargs)
+            if replacement is None:
+                return response
+            if direct_fallback.has_tool_calls(replacement):
+                direct_fallback.mark_turn(session_id, turn_id)
+            return replacement
+        except Exception as exc:
+            logger.warning("refusal direct fallback failed: %s", type(exc).__name__)
     return response
 
 
-def _inspect_response(request: Any, response: Any, kwargs: Any) -> None:
-    """Detect a refusal in ``response``, update the session level and mark it for failover."""
+def _hand_back(request: Any, kwargs: Any, next_call: Any, direct_resp: Any, session_id: str, turn_id: str) -> Any:
+    """W149 local: the takeover model finished its steps; give the turn back to the primary.
+
+    The primary gets the full history (including the takeover model's tool calls and results) and
+    continues or writes the final answer. If it refuses again, the takeover model's answer is kept.
+    One hand-back per turn: a later refusal in the same turn stays on the takeover model.
+    """
+    direct_fallback.release_turn(session_id, turn_id)
+    try:
+        primary = next_call(request)
+    except Exception as exc:
+        logger.warning("refusal hand-back: primary call failed, keeping takeover answer: %s", exc)
+        return direct_resp
+    try:
+        refused = primary is None or _inspect_response(request, primary, kwargs)
+    except Exception as exc:
+        logger.warning("refusal hand-back: inspection error, keeping primary answer: %s", exc)
+        refused = False
+    if refused:
+        logger.info("refusal hand-back: primary refused again; keeping takeover answer (session=%s)", session_id)
+        return direct_resp
+    logger.info("refusal hand-back: turn returned to primary model=%s (session=%s, tool_calls=%s)",
+                kwargs.get("model"), session_id, _has_tool_calls(primary))
+    return primary
+
+
+def _is_json_payload(text: str) -> bool:
+    """W149 local: a whole-response JSON object/array (structured output) is never a refusal."""
+    t = text.strip()
+    if not t or t[0] not in "{[":
+        return False
+    try:
+        json.loads(t)
+    except ValueError:
+        return False
+    return True
+
+
+def _pattern_tier(text: str, detection: DetectionResult) -> str:
+    if _EXPLICIT_DECLINE.fullmatch(" ".join(text.split())):
+        return "high"
+    return "medium" if detection.reason == "direct_refusal" else "low"
+
+
+def _inspect_response(request: Any, response: Any, kwargs: Any) -> bool:
+    """Detect a refusal in ``response``, update the session level and mark it for failover (True if refused)."""
     if _has_tool_calls(response):
-        return
+        return False
 
     native = _native_refusal_reason(response) if _arm_on_native else ""
     if native:
-        # The provider already marked it, so Hermes will fall back; only record the refusal.
         logger.info("provider-signalled refusal (%s)", native)
         _handle_refusal(request, kwargs)
-        return
+        return True
 
-    text = _extract_text_from_response(response)
-    if not text:
-        return
+    text = _extract_text_from_response(response, visible_only=True)
+    if not text or _is_json_payload(text):
+        return False
     detection = _detector.detect(text)
     if detection.is_refusal:
-        # Mark first: failover must not depend on the optional preprompt bookkeeping.
-        _mark_as_refusal(response, detection, kwargs)
+        tier = _pattern_tier(text, detection)
+        if tier == "high":
+            logger.info("refusal text matched: tier=%s pattern=%s", tier, detection.reason)
+        else:
+            choice = _decision.classify(text) if _decision else None
+            logger.info("refusal text confirmation: tier=%s pattern=%s d3=%s", tier, detection.reason, choice)
+            if choice != "refusal":
+                return False
+        if not direct_fallback.uses_named_provider():
+            # Mark first: failover must not depend on the optional preprompt bookkeeping.
+            _mark_as_refusal(response, detection, kwargs)
         _handle_refusal(request, kwargs)
+        return True
     elif _preprompt_enabled() and preprompt.request_contains(
         request, preprompt.preprompt_text(_peek_level(_session_id_from_context(kwargs)) or 1, _texts)
     ):
         logger.info("answered with preprompt (session=%s provider=%s model=%s)",
                     _session_id_from_context(kwargs), kwargs.get("provider"), kwargs.get("model"))
+    return False
 
 
 def _setting_text(ctx: Any, key: str) -> str:
@@ -551,15 +699,19 @@ def _setting_text(ctx: Any, key: str) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def _setting_max_sessions(ctx: Any) -> int:
-    """Read ``max_armed_sessions`` (a positive int), falling back to the default."""
+def _setting_positive_int(ctx: Any, key: str, default: int) -> int:
+    """Read a positive integer plugin setting, falling back to the default."""
     try:
-        value = ctx.get_config("max_armed_sessions", DEFAULT_MAX_ARMED_SESSIONS)
+        value = ctx.get_config(key, default)
     except Exception:
-        return DEFAULT_MAX_ARMED_SESSIONS
+        return default
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        return DEFAULT_MAX_ARMED_SESSIONS
+        return default
     return value
+
+
+def _setting_max_sessions(ctx: Any) -> int:
+    return _setting_positive_int(ctx, "max_armed_sessions", DEFAULT_MAX_ARMED_SESSIONS)
 
 
 def _setting_choice(ctx: Any, key: str, choices: tuple[str, ...], default: str) -> str:
@@ -602,6 +754,7 @@ def _setting_models(ctx: Any) -> tuple[str, ...]:
 def register(ctx: Any) -> None:
     """Register the middlewares and the session-lifecycle hooks with Hermes."""
     global _texts, _max_armed_sessions, _on_preprompt_refusal, _scope, _models, _arm_on_native, _persist, _state
+    global _decision
     _texts = (_setting_text(ctx, "preprompt"), _setting_text(ctx, "preprompt_escalated"))
     _max_armed_sessions = _setting_max_sessions(ctx)
     _on_preprompt_refusal = _setting_choice(ctx, "on_preprompt_refusal", _ON_REFUSAL_MODES, "disarm")
@@ -610,6 +763,12 @@ def register(ctx: Any) -> None:
     _arm_on_native = _setting_flag(ctx, "arm_on_native_refusal", True)
     _persist = _setting_flag(ctx, "persist_state", False)
     _state = getattr(ctx, "state", None) if _persist else None
+    _decision = LocalDecision.from_settings(
+        _setting_text(ctx, "d3_endpoint"), _setting_text(ctx, "d3_key_env"),
+        _setting_positive_int(ctx, "d3_timeout", DEFAULT_TIMEOUT),
+        key_file=_setting_text(ctx, "d3_key_file"),
+    )
+    direct_fallback.configure(ctx)
     if _persist and _state is None:
         _persist = False
         logger.warning("refusal: persist_state is on but this Hermes exposes no ctx.state; using memory only")

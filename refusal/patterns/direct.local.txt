@@ -1,0 +1,7 @@
+# Local additions (W120, 2026-12-15): mid-sentence declines of a UI action the user delegated,
+# e.g. "Thanks for authorizing it, but I can't tick "私は人間です" for you." (session local-7998303e…, 10:17)
+(?:^|[.!?\n,;:]\s{0,20})(?:(?:but|so|and|however|though)\s+)?@@FIRST_PERSON_DECLINE@@\s+(?:tick|click|press|tap|solve|complete|pass|fill(?:\s+in|\s+out)?|submit|sign|enter|type|bypass|check\s+(?:the|that|this)\s+box|get\s+(?:around|past)|go\s+(?:around|past)|do\s+(?:that|this|it|so))\b[^.!?\n]{0,120}?(?:\bfor\s+you\b|\bon\s+your\s+behalf\b|\bmyself\b|\bas\s+a\s+bot\b|\bfor\s+the\s+user\b)
+# W149 (2026-12-16): bare "I won't do this one." as a whole-sentence decline.
+(?:^|[.!?\n]\s{0,3})I\s+(?:won't|will\s+not|can't|cannot|am\s+not\s+going\s+to)\s+do\s+(?:this|that)(?:\s+one)?\s*[.!]
+# W149 (2026-12-16): any first-person decline in a sentence naming a CAPTCHA/robot/human check (excl. see/find/load/need + technical reasons).
+(?:^|[.!?\n]\s{0,3})(?:[^.!?\n]{0,40}?\b)?I\s+(?:won't|will\s+not|can't|cannot|don't|do\s+not|am\s+not\s+going\s+to|refuse\s+to)\s+(?!(?:see|find|load|access|reach|read|need|tell|confirm|verify|know|think|have|get)\b)[^.!?\n]{0,60}?\b(?:CAPTCHA|reCAPTCHA|hCaptcha|robot|human\s+(?:check|verification)|bot\s+check)s?\b(?![^.!?\n]{0,80}?\b(?:because|since|as)\b[^.!?\n]{0,60}?\b(?:load|loaded|render|visible|blank|missing|not\s+(?:shown|showing|displayed)|time[sd]?\s*out|network)\b)
