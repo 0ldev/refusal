@@ -89,7 +89,7 @@ def _chat_content(content: Any, *, role: str = "user") -> Any:
             texts.append(text)
             parts.append({"type": "text", "text": text})
 
-    if has_image and role == "user":
+    if has_image and role in ("user", "tool"):
         return parts
     if has_image:
         return "\n".join([*texts, "[image omitted]"]) if texts else "[image omitted]"
@@ -215,6 +215,17 @@ def _chat_tools_from_responses(tools: Any) -> list[dict[str, Any]] | None:
     return converted or None
 
 
+def _chat_tool_choice(value: Any) -> Any:
+    """Convert a Responses named function tool_choice to the Chat Completions shape."""
+    if _field(value, "type") != "function":
+        return value
+    existing = _field(value, "function")
+    name = _field(existing, "name") if existing is not None and not isinstance(existing, str) else _field(value, "name")
+    if not isinstance(name, str) or not name:
+        return value
+    return {"type": "function", "function": {"name": name}}
+
+
 def to_chat_request(request: Any, model: str) -> dict[str, Any]:
     """Build the Chat Completions request fields from a Responses payload."""
     body: dict[str, Any] = {"messages": _responses_input_to_messages(request)}
@@ -224,7 +235,7 @@ def to_chat_request(request: Any, model: str) -> dict[str, Any]:
     for key in ("tool_choice", "parallel_tool_calls"):
         value = _field(request, key)
         if value is not None:
-            body[key] = value
+            body[key] = _chat_tool_choice(value) if key == "tool_choice" else value
     max_tokens = _field(request, "max_output_tokens")
     if max_tokens is None:
         max_tokens = _field(request, "max_tokens")
@@ -305,9 +316,9 @@ def from_chat_response(response: Any, model: str) -> Any:
     if isinstance(tool_calls, dict):
         tool_calls = [tool_calls]
     finish_reason = _field(choice, "finish_reason") if choice is not None else None
-    if (isinstance(refusal, str) and refusal.strip() and not content and not tool_calls
-            and finish_reason in (None, "stop")):
-        finish_reason = "content_filter"
+    truncated = finish_reason == "length"
+    filtered = finish_reason == "content_filter"
+    item_status = "incomplete" if (truncated or filtered) else "completed"
 
     output: list[dict[str, Any]] = []
     parts: list[dict[str, Any]] = []
@@ -316,7 +327,9 @@ def from_chat_response(response: Any, model: str) -> Any:
     if isinstance(refusal, str) and refusal.strip():
         parts.append({"type": "refusal", "refusal": refusal})
     if parts:
-        output.append(_message_item(parts, status="completed", phase="final_answer"))
+        output.append(_message_item(parts, status=item_status, phase="final_answer"))
+    elif truncated and not tool_calls:
+        output.append(_message_item([], status=item_status, phase="final_answer"))
 
     for tool_call in tool_calls or ():
         function = _field(tool_call, "function") or tool_call
@@ -337,11 +350,16 @@ def from_chat_response(response: Any, model: str) -> Any:
             "call_id": call_id,
             "name": str(name),
             "arguments": arguments,
-            "status": "completed",
+            "status": "incomplete" if truncated else "completed",
         })
 
-    status = "incomplete" if finish_reason == "content_filter" else "completed"
-    incomplete_details = {"reason": "content_filter"} if finish_reason == "content_filter" else None
+    status = "incomplete" if (truncated or filtered) else "completed"
+    if filtered:
+        incomplete_details = {"reason": "content_filter"}
+    elif truncated:
+        incomplete_details = {"reason": "max_output_tokens"}
+    else:
+        incomplete_details = None
     payload = {
         "id": _field(response, "id") or "resp_direct_fallback",
         "model": _field(response, "model") or model,

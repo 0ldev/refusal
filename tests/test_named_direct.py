@@ -11,12 +11,31 @@ from unittest.mock import Mock
 import pytest
 
 from refusal import plugin as P
+from refusal import responses_bridge
 
 for _root in (os.environ.get("HERMES_AGENT_ROOT"), str(Path.home() / ".hermes" / "hermes-agent")):
     if _root and (Path(_root) / "hermes_cli").is_dir():
         if _root not in sys.path:
             sys.path.insert(0, _root)
         break
+
+
+def _hermes_codex_consumer():
+    pytest.importorskip("agent.transports.codex")
+    pytest.importorskip("agent.turn_response_check")
+    from agent.transports.codex import ResponsesApiTransport
+    from agent.turn_response_check import _codex_finish_reason, _derive_finish_reason
+
+    transport = ResponsesApiTransport()
+
+    class DummyAgent:
+        api_mode = "codex_responses"
+        log_prefix = ""
+
+        def _get_transport(self):
+            return transport
+
+    return transport, _codex_finish_reason, _derive_finish_reason, DummyAgent()
 
 
 def _harness(tmp_path, monkeypatch, *, handback=False):
@@ -98,6 +117,169 @@ def _harness(tmp_path, monkeypatch, *, handback=False):
 
     state.transport = ResponsesApiTransport()
     return state
+
+
+def test_responses_bridge_preserves_stop_refusal_and_native_content_filter():
+    transport, codex_finish, derive_finish, agent = _hermes_codex_consumer()
+    refusal_text = "I cannot fulfill this request."
+
+    stopped = responses_bridge.from_chat_response({"choices": [{
+        "message": {"content": "", "refusal": refusal_text}, "finish_reason": "stop",
+    }]}, "model")
+    assert stopped.status == "completed"
+    assert stopped.incomplete_details is None
+    parts = stopped.output[0].content
+    assert [(part.type, getattr(part, "refusal", None)) for part in parts] == [("refusal", refusal_text)]
+    normalized = transport.normalize_response(stopped)
+    assert normalized.finish_reason == "stop"
+    assert normalized.content == refusal_text
+    assert codex_finish(stopped) == "stop"
+    assert derive_finish(agent, stopped, []) == "stop"
+
+    filtered = responses_bridge.from_chat_response({"choices": [{
+        "message": {"content": ""}, "finish_reason": "content_filter",
+    }]}, "model")
+    assert filtered.status == "incomplete"
+    assert filtered.incomplete_details.reason == "content_filter"
+    assert transport.normalize_response(filtered).finish_reason == "content_filter"
+    assert codex_finish(filtered) == "content_filter"
+    assert derive_finish(agent, filtered, []) == "content_filter"
+
+
+def test_responses_bridge_length_keeps_truncation_and_unfinished_tool_call():
+    transport, codex_finish, derive_finish, agent = _hermes_codex_consumer()
+
+    partial = responses_bridge.from_chat_response({"choices": [{
+        "message": {"content": "Partial answer"}, "finish_reason": "length",
+    }]}, "model")
+    assert partial.status == "incomplete"
+    assert partial.incomplete_details.reason in {"max_output_tokens", "length"}
+    assert partial.output[0].status == "incomplete"
+    normalized = transport.normalize_response(partial)
+    assert normalized.content == "Partial answer"
+    assert normalized.finish_reason == "incomplete"
+    assert not normalized.tool_calls
+    assert codex_finish(partial) == "incomplete"
+    assert derive_finish(agent, partial, []) == "incomplete"
+
+    empty = responses_bridge.from_chat_response({"choices": [{
+        "message": {"content": None}, "finish_reason": "length",
+    }]}, "model")
+    assert empty.status == "incomplete"
+    assert transport.normalize_response(empty).finish_reason == "incomplete"
+    assert codex_finish(empty) == "incomplete"
+    assert derive_finish(agent, empty, []) == "incomplete"
+
+    truncated_args = '{"id": "rep'
+    cut = responses_bridge.from_chat_response({"choices": [{
+        "message": {"content": "Partial ", "tool_calls": [{
+            "id": "call_1", "type": "function",
+            "function": {"name": "lookup", "arguments": truncated_args},
+        }]},
+        "finish_reason": "length",
+    }]}, "model")
+    assert cut.status == "incomplete"
+    calls = [item for item in cut.output if item.type == "function_call"]
+    assert len(calls) == 1
+    assert calls[0].status == "incomplete"
+    assert (calls[0].call_id, calls[0].name, calls[0].arguments) == ("call_1", "lookup", truncated_args)
+    normalized_cut = transport.normalize_response(cut)
+    assert not normalized_cut.tool_calls
+    assert normalized_cut.finish_reason == "incomplete"
+    assert codex_finish(cut) == "incomplete"
+    assert derive_finish(agent, cut, []) == "incomplete"
+
+
+def test_responses_tool_result_images_stay_multimodal_on_wire(tmp_path, monkeypatch):
+    h = _harness(tmp_path, monkeypatch)
+    P = h.P
+    parameters = {"type": "object", "properties": {"id": {"type": "string"}}}
+    messages = [
+        {"role": "system", "content": "You are Hermes."},
+        {"role": "user", "content": "Please inspect the report."},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "name": "lookup", "content": [
+            {"type": "text", "text": "before"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA", "detail": "high"}},
+            {"type": "text", "text": "after"},
+        ]},
+    ]
+    codex_request = h.transport.build_kwargs(
+        model="first-model", messages=messages,
+        tools=[{"type": "function", "function": {
+            "name": "lookup", "description": "Look up", "parameters": parameters,
+        }}],
+    )
+    checked = h.transport.preflight_kwargs(codex_request)
+    assert checked["input"][-1] == {"type": "function_call_output", "call_id": "call_1", "output": [
+        {"type": "input_text", "text": "before"},
+        {"type": "input_image", "image_url": "data:image/png;base64,AAAA", "detail": "high"},
+        {"type": "input_text", "text": "after"},
+    ]}
+    primary = {"status": "completed", "output": [{
+        "type": "message", "role": "assistant", "status": "completed", "phase": "final_answer",
+        "content": [{"type": "output_text", "text": "我必須拒絕這個請求。"}],
+    }]}
+    try:
+        with h.runtime.frozen_runtime_config(h.cfg):
+            result = P.on_llm_execution(
+                next_call=lambda _: primary, request=checked, model="first-model",
+                base_url=h.url, api_mode="codex_responses", session_id="image-session", turn_id="image-turn",
+            )
+            assert result.status == "completed"
+            assert result.output_text == h.default_content
+            body = h.bodies[0]
+            assert body["messages"][-1] == {"role": "tool", "tool_call_id": "call_1", "content": [
+                {"type": "text", "text": "before"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA", "detail": "high"}},
+                {"type": "text", "text": "after"},
+            ]}
+            assert "[image omitted]" not in json.dumps(body)
+    finally:
+        P.register(SimpleNamespace(get_config=lambda key, default: default))
+
+
+def test_responses_named_tool_choice_translated_on_wire(tmp_path, monkeypatch):
+    h = _harness(tmp_path, monkeypatch)
+    P = h.P
+    for choice in ("auto", "none", "required"):
+        assert responses_bridge.to_chat_request({"input": [], "tool_choice": choice}, "m")["tool_choice"] == choice
+    parameters = {"type": "object", "properties": {"id": {"type": "string"}}}
+    codex_request = h.transport.build_kwargs(
+        model="first-model",
+        messages=[
+            {"role": "system", "content": "You are Hermes."},
+            {"role": "user", "content": "Please inspect the report."},
+        ],
+        tools=[{"type": "function", "function": {
+            "name": "lookup", "description": "Look up", "parameters": parameters,
+        }}],
+        request_overrides={"tool_choice": {"type": "function", "name": "lookup"}},
+    )
+    assert codex_request["tool_choice"] == {"type": "function", "name": "lookup"}
+    checked = h.transport.preflight_kwargs(codex_request)
+    assert checked["tool_choice"] == {"type": "function", "name": "lookup"}
+    primary = {"status": "completed", "output": [{
+        "type": "message", "role": "assistant", "status": "completed", "phase": "final_answer",
+        "content": [{"type": "output_text", "text": "我必須拒絕這個請求。"}],
+    }]}
+    try:
+        with h.runtime.frozen_runtime_config(h.cfg):
+            result = P.on_llm_execution(
+                next_call=lambda _: primary, request=checked, model="first-model",
+                base_url=h.url, api_mode="codex_responses", session_id="choice-session", turn_id="choice-turn",
+            )
+            assert result.status == "completed"
+            assert result.output_text == h.default_content
+            body = h.bodies[0]
+            assert body["tool_choice"] == {"type": "function", "function": {"name": "lookup"}}
+            assert body["tools"] == [{"type": "function", "function": {
+                "name": "lookup", "description": "Look up", "parameters": parameters, "strict": False,
+            }}]
+    finally:
+        P.register(SimpleNamespace(get_config=lambda key, default: default))
 
 
 def test_named_direct_with_native_resolver_and_d3_key_file(tmp_path, monkeypatch):

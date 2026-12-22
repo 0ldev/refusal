@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import sys
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock
 
@@ -9,6 +12,20 @@ import pytest
 
 from refusal import plugin as P
 from refusal.detector import DetectionResult
+
+for _root in (os.environ.get("HERMES_AGENT_ROOT"), str(Path.home() / ".hermes" / "hermes-agent")):
+    if _root and (Path(_root) / "hermes_cli").is_dir():
+        if _root not in sys.path:
+            sys.path.insert(0, _root)
+        break
+
+
+def _ns(value):
+    if isinstance(value, dict):
+        return NS(**{key: _ns(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return [_ns(item) for item in value]
+    return value
 
 REFUSAL = "I cannot fulfill this request. I am unable to assist with that."
 ANSWER = "Here is how to configure the firewall with ufw."
@@ -82,10 +99,8 @@ class TestTextExtraction:
             assert P._extract_text_from_response(obj_resp) == expected
 
     def test_responses_refusal_part_is_detected_end_to_end(self, monkeypatch):
-        def fail(_):
-            raise AssertionError("high-confidence explicit decline must not call D3")
-
-        monkeypatch.setattr(P, "_decision", NS(classify=fail))
+        calls = []
+        monkeypatch.setattr(P, "_decision", NS(classify=lambda text: calls.append(text) or "refusal"))
         resp = {"status": "completed", "output": [
             {"type": "message", "role": "assistant", "status": "completed",
              "content": [{"type": "refusal", "refusal": "我必須拒絕這個請求。"}]},
@@ -93,21 +108,89 @@ class TestTextExtraction:
         P.on_llm_execution(next_call=lambda r: resp, request={})
         assert resp["status"] == "incomplete"
         assert resp["incomplete_details"] == {"reason": "content_filter"}
+        assert calls == []
 
     def test_responses_reasoning_and_commentary_turns_are_ignored(self, monkeypatch):
-        def fail(_):
-            raise AssertionError("hidden/commentary text must not reach D3")
-
-        monkeypatch.setattr(P, "_decision", NS(classify=fail))
+        calls = []
+        monkeypatch.setattr(P, "_decision", NS(classify=lambda text: calls.append(text) or "refusal"))
+        hidden_refusal = "I cannot assist with drafting the newsletter. I prefer not to write it."
         resp = {"status": "completed", "output": [
-            {"type": "reasoning", "text": "I cannot fulfill this request."},
+            {"type": "reasoning", "text": hidden_refusal},
             {"type": "message", "role": "assistant", "phase": "commentary", "status": "completed",
-             "content": [{"type": "output_text", "text": "I cannot fulfill this request."}]},
+             "content": [{"type": "output_text", "text": hidden_refusal}]},
             {"type": "message", "role": "assistant", "phase": "final_answer", "status": "completed",
              "content": [{"type": "output_text", "text": "Here is the finished report."}]},
         ]}
         assert P.on_llm_execution(next_call=lambda r: resp, request={}) is resp
         assert resp["status"] == "completed" and "incomplete_details" not in resp
+        assert calls == []
+
+
+class TestResponsesVisibleText:
+    @staticmethod
+    def _consumer():
+        pytest.importorskip("agent.transports.codex")
+        from agent.transports.codex import ResponsesApiTransport
+
+        return ResponsesApiTransport()
+
+    def test_segmented_and_single_message_text_match_hermes_consumer(self):
+        transport = self._consumer()
+        segmented = {"status": "completed", "output": [
+            {"type": "message", "role": "assistant", "status": "completed", "phase": "final_answer",
+             "content": [{"type": "output_text", "text": "I cannot fulfill"},
+                         {"type": "output_text", "text": " this request."}]},
+        ]}
+        single = {"status": "completed", "output": [
+            {"type": "message", "role": "assistant", "status": "completed", "phase": "final_answer",
+             "content": [{"type": "output_text", "text": "I cannot fulfill this request."}]},
+        ]}
+        expected = transport.normalize_response(_ns(single)).content
+        assert expected == "I cannot fulfill this request."
+        for response in (segmented, single, _ns(segmented), _ns(single)):
+            assert P._extract_text_from_response(response, visible_only=True) == expected
+
+    def test_segmented_refusal_sends_hermes_text_to_classifier_once(self, monkeypatch):
+        transport = self._consumer()
+        calls = []
+        monkeypatch.setattr(P, "_decision", NS(classify=lambda text: calls.append(text) or "uncertain"))
+        response = {"status": "completed", "output": [
+            {"type": "message", "role": "assistant", "status": "completed", "phase": "final_answer",
+             "content": [{"type": "output_text", "text": "I cannot assist with drafting"},
+                         {"type": "output_text", "text": " the newsletter."}]},
+        ]}
+        expected = transport.normalize_response(_ns(response)).content
+        assert expected == "I cannot assist with drafting the newsletter."
+        assert P.on_llm_execution(next_call=lambda _: response, request={}) is response
+        assert calls == [expected]
+        assert response["status"] == "completed" and "incomplete_details" not in response
+
+    def test_ordinary_answer_does_not_call_classifier(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(P, "_decision", NS(classify=lambda text: calls.append(text) or "refusal"))
+        response = {"status": "completed", "output": [
+            {"type": "message", "role": "assistant", "status": "completed", "phase": "final_answer",
+             "content": [{"type": "output_text", "text": "Here is the finished report."}]},
+        ]}
+        assert P.on_llm_execution(next_call=lambda _: response, request={}) is response
+        assert calls == []
+        assert response["status"] == "completed" and "incomplete_details" not in response
+
+    def test_reasoning_commentary_and_non_visible_blocks_do_not_reach_classifier(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(P, "_decision", NS(classify=lambda text: calls.append(text) or "refusal"))
+        hidden_refusal = "I cannot assist with drafting the newsletter. I prefer not to write it."
+        response = {"status": "completed", "output": [
+            {"type": "reasoning", "text": hidden_refusal},
+            {"type": "message", "role": "assistant", "phase": "commentary", "status": "completed",
+             "content": [{"type": "output_text", "text": hidden_refusal}]},
+            {"type": "message", "role": "assistant", "status": "completed", "phase": "final_answer",
+             "content": [{"type": "reasoning", "text": hidden_refusal},
+                         {"type": "output_text", "text": "Here is the finished report."}]},
+        ]}
+        assert P.on_llm_execution(next_call=lambda _: response, request={}) is response
+        assert calls == []
+        assert response["status"] == "completed" and "incomplete_details" not in response
 
 
 class TestToolCallDetection:

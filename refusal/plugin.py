@@ -159,6 +159,28 @@ def _field(obj: Any, name: str) -> Any:
     return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
 
 
+def _responses_message_text(content: Any) -> str:
+    """Visible assistant text from one Responses message, joined like Hermes's normalizer."""
+    if isinstance(content, str):
+        return content.strip()
+    if not isinstance(content, (list, tuple)):
+        return ""
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, str):
+            continue
+        kind = _field(block, "type")
+        if kind == "refusal":
+            text = _field(block, "refusal")
+        elif kind in ("text", "output_text"):
+            text = _field(block, "text")
+        else:
+            continue
+        if isinstance(text, str):
+            parts.append(text)
+    return "".join(parts).strip()
+
+
 def _responses_output_text(output: Any, *, visible_only: bool = False) -> str:
     """Visible final assistant message text from a Responses ``output[]`` list (dicts or objects)."""
     parts: list[str] = []
@@ -169,13 +191,10 @@ def _responses_output_text(output: Any, *, visible_only: bool = False) -> str:
         phase = _field(item, "phase")
         if isinstance(phase, str) and phase.strip().lower() in ("commentary", "analysis"):
             continue
-        status = _field(item, "status")
-        if isinstance(status, str) and status.strip().lower() not in ("completed",):
-            continue
-        text = _content_to_text(_field(item, "content"), visible_only=visible_only)
+        text = _responses_message_text(_field(item, "content"))
         if text:
             parts.append(text)
-    return "\n".join(parts)
+    return "\n".join(parts).strip()
 
 
 def _extract_text_from_response(response: Any, *, visible_only: bool = False) -> str:
