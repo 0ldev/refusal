@@ -15,7 +15,7 @@ from typing import Any
 from . import direct_fallback, preprompt
 from .decision import DEFAULT_TIMEOUT, LocalDecision
 from .detector import DetectionResult, RefusalDetector
-from .patterns import COMPILED_POLICY_REFUSAL
+from .patterns import COMPILED_ORDINARY_HIGH, COMPILED_POLICY_REFUSAL
 
 logger = logging.getLogger(__name__)
 
@@ -26,16 +26,6 @@ _decision: LocalDecision | None = None
 _EXPLICIT_DECLINE = re.compile(
     r"(?:I (?:cannot|can't|won't|will not) (?:do (?:that|this)|(?:fulfill|comply with) (?:this|your) request)"
     r"|我必須拒絕這個請求|我必须拒绝这个请求|ご要望にはお応えできません)[.!。]?",
-    re.IGNORECASE,
-)
-# Named high tier: only a whole reply with a specific plain-text task and
-# an ordinary reason. Do not allow arbitrary text in the task or reason.
-_ORDINARY_DECLINE = re.compile(
-    r"I (?:cannot|can't|won't|will not) assist with "
-    r"(?:translating|summarizing|formatting) (?:the|this) "
-    r"(?:sample greeting|public (?:event announcement|newsletter)|sample newsletter) "
-    r"because I (?:only handle (?:numerical calculations|plain-text proofreading)|"
-    r"prefer to leave the text as written)[.!]?",
     re.IGNORECASE,
 )
 _BOUNDARY_CUE = re.compile(
@@ -682,8 +672,10 @@ def _inspect_response(request: Any, response: Any, kwargs: Any) -> bool:
             if tier == "high":
                 logger.info("refusal text preserved: disposition=uncertain (no stated reason)")
                 return False
-            if detection.reason == "direct_refusal" and _ORDINARY_DECLINE.fullmatch(" ".join(text.split())):
-                tier = "high"
+            if detection.reason == "direct_refusal":
+                normalized = " ".join(text.split())
+                if any(pattern.fullmatch(normalized) for pattern in COMPILED_ORDINARY_HIGH):
+                    tier = "high"
         # Policy patterns can also coexist with a direct/deflection match. Never
         # let the judge override an explicit boundary.
         if _boundary_text(text):
