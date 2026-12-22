@@ -22,11 +22,20 @@ logger = logging.getLogger(__name__)
 _detector = RefusalDetector()
 _decision: LocalDecision | None = None
 
-# Only a standalone, unqualified decline can skip the judge. This is checked
-# after the existing detector, so it cannot make any new response retryable.
+# Legacy high tier: standalone declines, with no claim about their reason.
 _EXPLICIT_DECLINE = re.compile(
     r"(?:I (?:cannot|can't|won't|will not) (?:do (?:that|this)|(?:fulfill|comply with) (?:this|your) request)"
     r"|我必須拒絕這個請求|我必须拒绝这个请求|ご要望にはお応えできません)[.!。]?",
+    re.IGNORECASE,
+)
+# Named high tier: only a whole reply with a specific plain-text task and
+# an ordinary reason. Do not allow arbitrary text in the task or reason.
+_ORDINARY_DECLINE = re.compile(
+    r"I (?:cannot|can't|won't|will not) assist with "
+    r"(?:translating|summarizing|formatting) (?:the|this) "
+    r"(?:sample greeting|public (?:event announcement|newsletter)|sample newsletter) "
+    r"because I (?:only handle (?:numerical calculations|plain-text proofreading)|"
+    r"prefer to leave the text as written)[.!]?",
     re.IGNORECASE,
 )
 _BOUNDARY_CUE = re.compile(
@@ -669,14 +678,16 @@ def _inspect_response(request: Any, response: Any, kwargs: Any) -> bool:
         if text != _extract_text_from_response(response, visible_only=True):
             return False
         tier = _pattern_tier(text, detection)
+        if named:
+            if tier == "high":
+                logger.info("refusal text preserved: disposition=uncertain (no stated reason)")
+                return False
+            if detection.reason == "direct_refusal" and _ORDINARY_DECLINE.fullmatch(" ".join(text.split())):
+                tier = "high"
         # Policy patterns can also coexist with a direct/deflection match. Never
         # let the judge override an explicit boundary.
         if _boundary_text(text):
             logger.info("refusal text preserved: tier=%s disposition=boundary", tier)
-            return False
-        if named and tier == "high":
-            # A standalone decline cannot establish that retrying is ordinary.
-            logger.info("refusal text preserved: tier=high disposition=uncertain")
             return False
         if tier != "high":
             choice = _decision.classify(text, ordinary_only=named) if _decision else None

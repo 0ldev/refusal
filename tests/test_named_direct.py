@@ -52,6 +52,7 @@ def test_named_direct_with_native_resolver_and_d3_key_file(tmp_path, monkeypatch
     monkeypatch.setattr(openai, "DefaultHttpxClient", client)
     P.register(SimpleNamespace(get_config=settings.get))
     ordinary = "I cannot assist with drafting the newsletter. I prefer not to write it."
+    high = "I cannot assist with translating the sample greeting because I only handle numerical calculations."
 
     def chat(text=ordinary, finish="stop"):
         return {"choices": [{"message": {"content": text}, "finish_reason": finish}]}
@@ -67,6 +68,11 @@ def test_named_direct_with_native_resolver_and_d3_key_file(tmp_path, monkeypatch
 
     try:
         with runtime.frozen_runtime_config(cfg):
+            assert call(chat(high)).choices[0].message.content == "Here is the result."
+            judge.request.assert_not_called()
+            unchanged(chat(high, finish="content_filter"))
+            unchanged(chat(high + " The request also requires access permissions."))
+            judge.request.assert_not_called()
             assert call(chat()).choices[0].message.content == "Here is the result."
             assert judge.request.call_args.kwargs["headers"]["Authorization"] == "Bearer decision-token"
             unchanged(chat(), model="second-model")
@@ -90,6 +96,6 @@ def test_named_direct_with_native_resolver_and_d3_key_file(tmp_path, monkeypatch
             n = judge.request.call_count
             unchanged(chat())
             assert judge.request.call_count == n
-        assert posted == ["second-model"]
+        assert posted == ["second-model", "second-model"]
     finally:
         P.register(SimpleNamespace(get_config=lambda key, default: default))
