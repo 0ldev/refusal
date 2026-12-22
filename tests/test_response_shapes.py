@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import sys
 from pathlib import Path
@@ -175,6 +176,30 @@ class TestResponsesVisibleText:
         assert P.on_llm_execution(next_call=lambda _: response, request={}) is response
         assert calls == []
         assert response["status"] == "completed" and "incomplete_details" not in response
+
+    @pytest.mark.parametrize("as_object", [False, True])
+    def test_incomplete_message_text_does_not_reach_classifier_or_fallback(self, monkeypatch, as_object):
+        calls = []
+        fallback = []
+        monkeypatch.setattr(P, "_decision", NS(classify=lambda text: calls.append(text) or "uncertain"))
+        monkeypatch.setattr(P.direct_fallback, "applies", lambda kwargs: True)
+        monkeypatch.setattr(P.direct_fallback, "call", lambda *args, **kwargs: fallback.append(args))
+        payload = {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": [
+            {"type": "message", "role": "assistant", "status": "incomplete", "phase": "final_answer",
+             "content": [{"type": "output_text", "text": "I cannot assist with drafting"},
+                         {"type": "output_text", "text": " the newsletter. I prefer not to write it."}]},
+        ]}
+        snapshot = copy.deepcopy(payload)
+        response = _ns(payload) if as_object else payload
+        assert P.on_llm_execution(next_call=lambda _: response, request={}) is response
+        assert calls == []
+        assert fallback == []
+        if as_object:
+            assert response.status == "incomplete"
+            assert response.incomplete_details.reason == "max_output_tokens"
+            assert response.output[0].status == "incomplete"
+        else:
+            assert response == snapshot
 
     def test_reasoning_commentary_and_non_visible_blocks_do_not_reach_classifier(self, monkeypatch):
         calls = []

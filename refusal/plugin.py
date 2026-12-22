@@ -191,6 +191,9 @@ def _responses_output_text(output: Any, *, visible_only: bool = False) -> str:
         phase = _field(item, "phase")
         if isinstance(phase, str) and phase.strip().lower() in ("commentary", "analysis"):
             continue
+        status = _field(item, "status")
+        if isinstance(status, str) and status.strip().lower() not in ("completed",):
+            continue
         text = _responses_message_text(_field(item, "content"))
         if text:
             parts.append(text)

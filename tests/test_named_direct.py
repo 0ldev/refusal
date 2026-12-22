@@ -4,6 +4,7 @@ import json
 import os
 import ssl
 import sys
+import typing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -36,6 +37,80 @@ def _hermes_codex_consumer():
             return transport
 
     return transport, _codex_finish_reason, _derive_finish_reason, DummyAgent()
+
+
+def _literal_part_types(part_param) -> set[str]:
+    annotation = typing.get_type_hints(part_param, include_extras=True)["type"]
+    while typing.get_origin(annotation) is typing.Required:
+        annotation = typing.get_args(annotation)[0]
+    return set(typing.get_args(annotation))
+
+
+def _allowed_part_types(message_param) -> set[str]:
+    hints = typing.get_type_hints(message_param, include_extras=True)
+    content = hints["content"]
+    while typing.get_origin(content) is typing.Required:
+        content = typing.get_args(content)[0]
+    allowed: set[str] = set()
+    for arg in typing.get_args(content):
+        if arg is str:
+            continue
+        item = typing.get_args(arg)[0]
+        for part in typing.get_args(item) or (item,):
+            allowed.update(_literal_part_types(part))
+    return allowed
+
+
+def _assert_receiver_chat_messages(body):
+    """Validate each Chat message against the installed openai Param annotations."""
+    from openai.types.chat import (
+        ChatCompletionContentPartImageParam,
+        ChatCompletionToolMessageParam,
+        ChatCompletionUserMessageParam,
+    )
+
+    tool_types = _allowed_part_types(ChatCompletionToolMessageParam)
+    user_types = _allowed_part_types(ChatCompletionUserMessageParam)
+    assert tool_types == {"text"} and "image_url" in user_types
+    assert "image_url" in _literal_part_types(ChatCompletionContentPartImageParam)
+    for message in body["messages"]:
+        role = message["role"]
+        if role == "tool":
+            assert set(message) == {"role", "tool_call_id", "content"}
+            assert isinstance(message["tool_call_id"], str) and message["tool_call_id"]
+            content = message["content"]
+            assert isinstance(content, str) or (
+                isinstance(content, list) and content and all(
+                    isinstance(part, dict) and part.get("type") in tool_types
+                    and isinstance(part.get("text"), str)
+                    for part in content
+                )
+            )
+        elif role == "user":
+            content = message["content"]
+            assert isinstance(content, str) or (
+                isinstance(content, list) and content and all(
+                    isinstance(part, dict) and part.get("type") in user_types for part in content
+                )
+            )
+            if isinstance(content, list):
+                for part in content:
+                    if part["type"] == "text":
+                        assert isinstance(part.get("text"), str)
+                    elif part["type"] == "image_url":
+                        image = part.get("image_url")
+                        assert isinstance(image, dict) and isinstance(image.get("url"), str) and image["url"]
+        elif role == "assistant":
+            content = message.get("content")
+            assert content is None or isinstance(content, (str, list))
+            for call in message.get("tool_calls") or ():
+                assert set(call) == {"id", "type", "function"}
+                assert call["type"] == "function" and isinstance(call["id"], str)
+                function = call["function"]
+                assert set(function) == {"name", "arguments"}
+                assert isinstance(function["name"], str) and isinstance(function["arguments"], str)
+        else:
+            assert role in {"system", "developer"} and isinstance(message.get("content"), str)
 
 
 def _harness(tmp_path, monkeypatch, *, handback=False):
@@ -76,6 +151,7 @@ def _harness(tmp_path, monkeypatch, *, handback=False):
         assert req.url == url + "/chat/completions"
         assert req.headers["authorization"] == "Bearer unit-test-token"
         body = json.loads(req.content)
+        _assert_receiver_chat_messages(body)
         state.posted.append(body["model"])
         state.bodies.append(body)
         reply = state.reply or {"content": state.default_content, "finish_reason": "stop"}
@@ -231,11 +307,81 @@ def test_responses_tool_result_images_stay_multimodal_on_wire(tmp_path, monkeypa
             assert result.status == "completed"
             assert result.output_text == h.default_content
             body = h.bodies[0]
-            assert body["messages"][-1] == {"role": "tool", "tool_call_id": "call_1", "content": [
-                {"type": "text", "text": "before"},
+            assert [m["role"] for m in body["messages"]] == ["system", "user", "assistant", "tool", "user"]
+            assert body["messages"][3] == {
+                "role": "tool", "tool_call_id": "call_1", "content": "before\nafter",
+            }
+            assert body["messages"][4] == {"role": "user", "content": [
+                {"type": "text", "text": "[tool data: image 1 of 1 returned by tool call call_1]"},
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA", "detail": "high"}},
-                {"type": "text", "text": "after"},
             ]}
+            assert "image_url" not in json.dumps(body["messages"][3])
+            assert "[image omitted]" not in json.dumps(body)
+    finally:
+        P.register(SimpleNamespace(get_config=lambda key, default: default))
+
+
+def test_responses_parallel_tool_images_stay_after_the_tool_reply_group(tmp_path, monkeypatch):
+    h = _harness(tmp_path, monkeypatch)
+    P = h.P
+    parameters = {"type": "object", "properties": {"id": {"type": "string"}}}
+    messages = [
+        {"role": "system", "content": "You are Hermes."},
+        {"role": "user", "content": "Please inspect the two reports."},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{\"id\":\"1\"}"}},
+            {"id": "call_2", "type": "function", "function": {"name": "lookup", "arguments": "{\"id\":\"2\"}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "name": "lookup", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ]},
+        {"role": "tool", "tool_call_id": "call_2", "name": "lookup", "content": [
+            {"type": "text", "text": "second text"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB", "detail": "low"}},
+        ]},
+    ]
+    codex_request = h.transport.build_kwargs(
+        model="first-model", messages=messages,
+        tools=[{"type": "function", "function": {
+            "name": "lookup", "description": "Look up", "parameters": parameters,
+        }}],
+    )
+    checked = h.transport.preflight_kwargs(codex_request)
+    outputs = [item for item in checked["input"] if item["type"] == "function_call_output"]
+    assert [(item["call_id"], item["output"]) for item in outputs] == [
+        ("call_1", [{"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]),
+        ("call_2", [
+            {"type": "input_text", "text": "second text"},
+            {"type": "input_image", "image_url": "data:image/png;base64,BBBB", "detail": "low"},
+        ]),
+    ]
+    primary = {"status": "completed", "output": [{
+        "type": "message", "role": "assistant", "status": "completed", "phase": "final_answer",
+        "content": [{"type": "output_text", "text": "我必須拒絕這個請求。"}],
+    }]}
+    try:
+        with h.runtime.frozen_runtime_config(h.cfg):
+            result = P.on_llm_execution(
+                next_call=lambda _: primary, request=checked, model="first-model",
+                base_url=h.url, api_mode="codex_responses", session_id="parallel-session", turn_id="parallel-turn",
+            )
+            assert result.status == "completed"
+            assert result.output_text == h.default_content
+            body = h.bodies[0]
+            assert [m["role"] for m in body["messages"]] == ["system", "user", "assistant", "tool", "tool", "user"]
+            assert body["messages"][2]["tool_calls"][0]["id"] == "call_1"
+            assert body["messages"][2]["tool_calls"][1]["id"] == "call_2"
+            assert body["messages"][3] == {"role": "tool", "tool_call_id": "call_1", "content": ""}
+            assert body["messages"][4] == {
+                "role": "tool", "tool_call_id": "call_2", "content": "second text",
+            }
+            assert body["messages"][5] == {"role": "user", "content": [
+                {"type": "text", "text": "[tool data: image 1 of 2 returned by tool call call_1]"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "text", "text": "[tool data: image 2 of 2 returned by tool call call_2]"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB", "detail": "low"}},
+            ]}
+            assert "image_url" not in json.dumps(body["messages"][3:5])
             assert "[image omitted]" not in json.dumps(body)
     finally:
         P.register(SimpleNamespace(get_config=lambda key, default: default))

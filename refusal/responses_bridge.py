@@ -89,11 +89,58 @@ def _chat_content(content: Any, *, role: str = "user") -> Any:
             texts.append(text)
             parts.append({"type": "text", "text": text})
 
-    if has_image and role in ("user", "tool"):
+    if has_image and role == "user":
         return parts
     if has_image:
         return "\n".join([*texts, "[image omitted]"]) if texts else "[image omitted]"
     return "\n".join(texts)
+
+
+def _tool_result_content(content: Any) -> tuple[str, list[dict[str, Any]]]:
+    """Split a Responses tool output into Chat tool text and image parts.
+
+    ``ChatCompletionToolMessageParam.content`` accepts only a string or text parts,
+    so images are returned separately to be attached to a following user message.
+    """
+    if content is None:
+        return "", []
+    if isinstance(content, str):
+        return content, []
+    if not isinstance(content, (list, tuple)):
+        return str(content), []
+    texts: list[str] = []
+    images: list[dict[str, Any]] = []
+    for part in content:
+        if isinstance(part, str):
+            if part:
+                texts.append(part)
+            continue
+        kind = _field(part, "type")
+        if kind == "input_image" or (kind is None and _field(part, "image_url") is not None):
+            image = _image_part(part)
+            if image is not None:
+                images.append(image)
+            continue
+        text = _part_text(part)
+        if text:
+            texts.append(text)
+    return "\n".join(texts), images
+
+
+def _tool_image_message(pending: list[tuple[str, list[dict[str, Any]]]]) -> dict[str, Any] | None:
+    """Build one multimodal user message carrying tool-returned images as tool data."""
+    entries = [(call_id, image) for call_id, images in pending for image in images]
+    if not entries:
+        return None
+    parts: list[dict[str, Any]] = []
+    total = len(entries)
+    for index, (call_id, image) in enumerate(entries, start=1):
+        parts.append({
+            "type": "text",
+            "text": f"[tool data: image {index} of {total} returned by tool call {call_id}]",
+        })
+        parts.append(image)
+    return {"role": "user", "content": parts}
 
 
 def _responses_input_to_messages(request: Any) -> list[dict[str, Any]]:
@@ -119,6 +166,7 @@ def _responses_input_to_messages(request: Any) -> list[dict[str, Any]]:
         return messages
 
     pending_tool_calls: list[dict[str, Any]] = []
+    pending_tool_images: list[tuple[str, list[dict[str, Any]]]] = []
 
     def flush_tool_calls() -> None:
         if not pending_tool_calls:
@@ -131,12 +179,27 @@ def _responses_input_to_messages(request: Any) -> list[dict[str, Any]]:
             messages.append({"role": "assistant", "content": "", "tool_calls": list(pending_tool_calls)})
         pending_tool_calls.clear()
 
+    def flush_tool_images() -> None:
+        if not pending_tool_images:
+            return
+        message = _tool_image_message(pending_tool_images)
+        pending_tool_images.clear()
+        if message is not None:
+            messages.append(message)
+
+    def add_tool_output(call_id: Any, output: Any) -> None:
+        text, images = _tool_result_content(output)
+        messages.append({"role": "tool", "tool_call_id": str(call_id), "content": text})
+        if images:
+            pending_tool_images.append((str(call_id), images))
+
     for item in raw_input if isinstance(raw_input, (list, tuple)) else ():
         kind = _field(item, "type")
         role = _field(item, "role")
         if kind in ("reasoning", "compaction", "item_reference"):
             continue
         if kind in ("function_call", "custom_tool_call"):
+            flush_tool_images()
             name = _field(item, "name") or ""
             arguments = _field(item, "arguments") if kind == "function_call" else _field(item, "input")
             if isinstance(arguments, (dict, list)):
@@ -157,26 +220,20 @@ def _responses_input_to_messages(request: Any) -> list[dict[str, Any]]:
         flush_tool_calls()
         if kind in ("function_call_output", "custom_tool_call_output"):
             call_id = _field(item, "call_id") or _field(item, "id") or ""
-            messages.append({
-                "role": "tool",
-                "tool_call_id": str(call_id),
-                "content": _chat_content(_field(item, "output"), role="tool"),
-            })
+            add_tool_output(call_id, _field(item, "output"))
             continue
-        if role in ("user", "assistant", "system", "developer", "tool"):
-            if role == "tool":
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": str(_field(item, "call_id") or ""),
-                    "content": _chat_content(_field(item, "content"), role="tool"),
-                })
-            else:
-                add_message(role, _chat_content(_field(item, "content"), role=role))
+        if role == "tool":
+            add_tool_output(_field(item, "call_id") or "", _field(item, "content"))
+            continue
+        flush_tool_images()
+        if role in ("user", "assistant", "system", "developer"):
+            add_message(role, _chat_content(_field(item, "content"), role=role))
             continue
         if kind is None:
             continue
         # Unknown Responses item kinds (built-in tool calls, etc.) are not sent to Chat Completions.
     flush_tool_calls()
+    flush_tool_images()
     return messages
 
 
